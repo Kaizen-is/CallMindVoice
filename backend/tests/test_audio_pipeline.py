@@ -49,6 +49,8 @@ def _reset_audio(monkeypatch) -> Iterator[None]:  # noqa: ANN001
         "VOICE_ISOLATION_FALLBACK", "SERVER_VAD", "SILERO_VAD_MODEL", "AUDIO_LAB",
     ):  # fmt: skip
         monkeypatch.delenv(key, raising=False)
+    # The real model is in the repo; tests that do not ask for it run without it.
+    monkeypatch.setenv("SILERO_VAD_MODEL", "off")
     set_silero_session(None, "")
     store.clear()
     yield
@@ -315,3 +317,56 @@ def test_pcm_helpers_round_trip() -> None:
     back, rate = decode_wav(to_wav(x, RATE))
     assert rate == RATE and np.allclose(back, x, atol=1e-4)
     assert len(from_pcm16(b"\x00\x00\xff\x7f")) == 2
+
+
+# ── the real Silero model on a real recording (skipped without onnxruntime) ──
+
+
+def _real_silero(monkeypatch) -> SileroVad:  # noqa: ANN001
+    pytest.importorskip("onnxruntime")
+    from app.config import REPO_ROOT
+
+    model = REPO_ROOT / "models" / "silero-vad" / "silero_vad.onnx"
+    if not model.is_file():
+        pytest.skip("models/silero-vad/silero_vad.onnx missing")
+    monkeypatch.setenv("SILERO_VAD_MODEL", str(model))
+    set_silero_session(None, "")
+    return SileroVad()
+
+
+def _person(n: str) -> np.ndarray:
+    from app.config import REPO_ROOT
+
+    samples, rate = decode_wav((REPO_ROOT / "benchmarks" / "stt-uz" / f"{n}.wav").read_bytes())
+    assert rate == RATE
+    return samples
+
+
+def _clicks(n: int) -> np.ndarray:
+    rng = np.random.default_rng(3)
+    out = np.zeros(n, np.float32)
+    for at in range(4800, n - 200, 2880):  # a key every 180 ms
+        out[at : at + 80] += 0.5 * rng.standard_normal(80) * np.exp(-np.arange(80) / 12)
+    return out
+
+
+def test_real_silero_finds_a_real_speaker_and_ignores_keyboard_clicks(monkeypatch) -> None:  # noqa: ANN001
+    silero = _real_silero(monkeypatch)
+    pad = np.zeros(RATE, np.float32)
+    speech = np.concatenate([pad, _person("01"), pad])
+    clicks = _clicks(len(speech))
+    found = silero.detect(speech + clicks, RATE).segments
+    assert found and found[0].start_ms >= 900 and found[-1].end_ms <= len(speech) / RATE * 1000
+    assert silero.detect(clicks, RATE).segments == []  # typing is not speech
+    # The energy VAD, for contrast, takes the typing for speech.
+    assert EnergyVad().detect(clicks, RATE).segments
+
+
+def test_real_silero_runs_far_faster_than_real_time(monkeypatch) -> None:  # noqa: ANN001
+    import time
+
+    silero = _real_silero(monkeypatch)
+    audio = np.tile(_person("02"), 4)
+    started = time.perf_counter()
+    silero.detect(audio, RATE)
+    assert time.perf_counter() - started < 0.2 * len(audio) / RATE

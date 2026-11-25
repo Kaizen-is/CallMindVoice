@@ -38,7 +38,9 @@ const RECOMMENDED: Settings = {
   noiseSuppression: false,
   voiceIsolation: true,
   isolationProvider: 'inworld',
-  vad: 'energy',
+  // Silero ignores clicks and typing that the energy VAD takes for speech; the energy VAD is used
+  // when this server has no Silero (see the effect on `caps`).
+  vad: 'silero',
   trim: false,
   minSpeechMs: 250,
   endSilenceMs: 700,
@@ -451,6 +453,10 @@ export function AudioLab({
   const isolationAvailable = isolationProviders.some((p) => p.id === settings.isolationProvider && p.available);
   const sileroAvailable = caps?.vad.some((v) => v.id === 'silero' && v.available) ?? false;
   const nsAvailable = caps?.noiseSuppression.available ?? false;
+  // A remembered or recommended Silero choice on a server without it: the energy VAD instead.
+  useEffect(() => {
+    if (caps && !sileroAvailable && settings.vad === 'silero') setSettings((s) => ({ ...s, vad: 'energy' }));
+  }, [caps, sileroAvailable, settings.vad]);
 
   const run = useCallback(async () => {
     if (!original || busy) return;

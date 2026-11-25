@@ -35,6 +35,10 @@ dependencies = [
 zipformer = [
   "sherpa-onnx>=2.0",
 ]
+# Silero VAD, the neural speech detector (models/silero-vad). Without it the energy VAD is used.
+vad = [
+  "onnxruntime>=1.18",
+]
 dev = [
   "pytest>=8",
   "ruff>=0.5",

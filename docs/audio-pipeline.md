@@ -99,10 +99,28 @@ stages. Interfaces (`app/audio/types.py`): `AudioFrame`,
   lower-rate input is flagged ("upsampled, missing band not restored", and for
   8 kHz "no telephony-specific model"). Its model card: it keeps the **louder**
   voice — dominant-speaker isolation, not caller identification.
-- **VAD**: `energy` (always available) and `silero` (Silero VAD on onnxruntime,
-  no torch; model loaded once per process, state per stream; tensors as in
-  silero-vad's `OnnxWrapper`). Hysteresis 0.5 / 0.35, min speech, min silence
-  and 250 ms pre-roll/post-roll padding.
+- **VAD**: `energy` (always available) and `silero` (Silero VAD 6.3, MIT,
+  `models/silero-vad/silero_vad.onnx`, 2.2 MB, on onnxruntime — no torch; model
+  loaded once per process, state per stream; tensors as in silero-vad's
+  `OnnxWrapper`). Hysteresis 0.5 / 0.35, min speech, min silence and 250 ms
+  pre-roll/post-roll padding. The lab recommends Silero when the server has it.
+
+  Measured 25 Nov on `benchmarks/stt-uz/01.wav` (a real speaker, 6.7 s, padded
+  with 1 s of silence each side; segments in seconds, padding included):
+
+  | Scene | Energy VAD | Silero VAD |
+  |---|---|---|
+  | Clean speech | 1.49–7.89 | 1.64–4.31, 4.61–7.83 |
+  | Quiet speaker (−24 dB) | 1.69–4.19, 4.63–7.67 | 1.70–4.35, 4.61–7.83 |
+  | Fan noise, SNR 0 dB | 1.75–7.75 | 1.70–4.31, 4.61–7.77 |
+  | Speech + keyboard clicks | 0.05–8.66 (all of it) | 1.64–4.31, 4.61–7.83 |
+  | Keyboard clicks only | 0.05–8.66 | none |
+  | Fan noise only | none | none |
+  | Another person only (−12 dB) | 0.99–6.77 | 1.00–6.39 |
+
+  Silero ignores typing that the energy VAD takes for speech, and stays put in
+  noise and on a quiet speaker. Neither tells the caller from another person.
+  Speed: 86.6 s of audio in 238 ms on one CPU thread (RTF 0.003).
 - **Live turns**: `prepare_live()` runs before STT in the phone, Playground and
   demo routes. With the flags off (default) it returns the bytes untouched.
 - **Fallback**: `VOICE_ISOLATION_FALLBACK=original` passes the original audio
@@ -137,8 +155,8 @@ bridge `VAD_BARGE_WHILE_THINKING`, `VAD_REARM_MS` (plus the existing `VAD_*`).
 Needs installing / downloading (not done on the dev PC):
 - Voice isolation: torch + the Inworld package + its weights (Hugging Face) on
   the sidecar host; start the sidecar, set `VOICE_ISOLATION_URL`.
-- Silero: `pip install onnxruntime` in `backend/.venv` and the `silero_vad.onnx`
-  file (silero-vad repo, `src/silero_vad/data/`); set `SILERO_VAD_MODEL`.
+- Silero: the model is in the repo; the server needs `onnxruntime`
+  (`pip install -e ".[vad]"` in `backend/`). Installed on the dev PC.
 
 ## 5. Running and testing
 

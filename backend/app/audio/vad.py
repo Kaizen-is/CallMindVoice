@@ -10,8 +10,9 @@ VAD detects speech, not WHO speaks: it is never a speaker check.
 Silero VAD runs on onnxruntime alone (no torch). Its tensors, from snakers4/silero-vad
 `utils_vad.OnnxWrapper`: input "input" float32 (1, context + window), "state" float32 (2, 1, 128),
 "sr" int64 scalar; outputs (probability, new state). Window 512 samples at 16 kHz (32 ms) and 256 at
-8 kHz, with the last 64 / 32 samples of the previous window prepended as context. Set
-SILERO_VAD_MODEL to the path of `silero_vad.onnx` and install `onnxruntime` to enable it.
+8 kHz, with the last 64 / 32 samples of the previous window prepended as context.
+The model is `models/silero-vad/silero_vad.onnx` (silero-vad 6.3, MIT); SILERO_VAD_MODEL points
+elsewhere or, set to `off`, disables it. Needs `onnxruntime` (pip install -e ".[vad]").
 """
 
 import logging
@@ -23,6 +24,7 @@ import numpy as np
 
 from app.audio.dsp import resample
 from app.audio.types import SpeechSegment, VadResult
+from app.config import REPO_ROOT
 from app.env import env
 
 log = logging.getLogger("callmind.audio.vad")
@@ -112,9 +114,10 @@ def _load_session():  # noqa: ANN202
     global _session, _session_path
     if _session is not None and _session_path == "test":
         return _session  # installed by set_silero_session
-    path = env("SILERO_VAD_MODEL")
-    if not path:
+    override = env("SILERO_VAD_MODEL")
+    if override.lower() == "off":
         return None
+    path = str(Path(override).resolve()) if override else str(REPO_ROOT / "models" / "silero-vad" / "silero_vad.onnx")
     with _session_lock:
         if _session is not None and _session_path == path:
             return _session
