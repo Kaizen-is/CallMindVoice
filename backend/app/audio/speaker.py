@@ -1,0 +1,344 @@
+"""
+Speaker check: keep the caller's voice, mute other people's, before speech recognition.
+
+No voice memo: the caller's voiceprint is learned from their own first turn(s) of the call, kept in
+memory for that call only (CALL_TTL_S), never written to disk and never used for anything else. It
+is NOT authentication and must never be treated as such.
+
+Each utterance is split into speech pieces (Silero VAD, else the energy VAD). Pieces of at least
+MIN_JUDGE_MS get a voiceprint (TitaNet small, NVIDIA NeMo, on sherpa-onnx; ~11 ms per second of audio
+on one CPU thread) compared with the caller's by cosine similarity: below SPEAKER_CHECK_THRESHOLD the
+piece is muted. Shorter pieces follow the nearest judged piece (too short to judge alone).
+
+First turn: the longest piece defines the caller (the person at the mic usually speaks most); pieces
+that agree with it are enrolled together, nothing is muted yet. Later turns are checked, and pieces
+that clearly match refresh the voiceprint slowly.
+
+Calibrated 26 Nov on benchmarks/stt-uz (10 speakers, 1 s pieces): caller lowest score 0.47, other
+speakers highest 0.52; at 0.40, 0% of the caller's pieces were muted and ~3% of other voices' kept.
+Those speakers each used their own microphone, which helps; two people at one mic score closer.
+
+Env: SPEAKER_CHECK (off | browser), SPEAKER_CHECK_THRESHOLD (0.40), SPEAKER_MODEL (path, or off).
+"""
+
+import hashlib
+import logging
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from app.audio.dsp import level_db, resample, to_wav
+from app.audio.types import SpeechSegment
+from app.audio.vad import VADS, VadSettings
+from app.config import REPO_ROOT
+from app.env import env
+from app.speech.wav import decode_wav
+
+log = logging.getLogger("callmind.audio.speaker")
+
+RATE = 16000
+MIN_JUDGE_MS = 800  # shorter pieces cannot be judged reliably on their own
+MIN_ENROLL_MS = 1500  # speech needed to learn the caller's voice
+REFRESH_MARGIN = 0.15  # a piece this far above the threshold refreshes the voiceprint
+REFRESH_RATE = 0.2
+CALL_TTL_S = 30 * 60
+MAX_CALLS = 2000
+FADE_MS = 15
+SEGMENTS = VadSettings(threshold=0.5, neg_threshold=0.35, min_speech_ms=150, min_silence_ms=250, pad_ms=80)
+
+
+def threshold() -> float:
+    try:
+        return float(env("SPEAKER_CHECK_THRESHOLD", "0.40"))
+    except ValueError:
+        return 0.40
+
+
+def enabled_for(route: str) -> bool:
+    return route == "browser" and env("SPEAKER_CHECK", "off").strip().lower() in ("browser", "1", "on", "true")
+
+
+# ── the model (one per process) ─────────────────────────────────────
+
+_lock = threading.Lock()
+_extractor = None
+_extractor_path = ""
+
+
+def _model_path() -> str | None:
+    override = env("SPEAKER_MODEL")
+    if override.lower() == "off":
+        return None
+    path = Path(override) if override else REPO_ROOT / "models" / "speaker" / "nemo_en_titanet_small.onnx"
+    return str(path) if path.is_file() else None
+
+
+def _load():  # noqa: ANN202
+    global _extractor, _extractor_path
+    path = _model_path()
+    if not path:
+        return None
+    with _lock:
+        if _extractor is not None and _extractor_path == path:
+            return _extractor
+        try:
+            import sherpa_onnx  # noqa: PLC0415 - optional dependency (the "zipformer" extra)
+
+            config = sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=path, num_threads=1)
+            _extractor = sherpa_onnx.SpeakerEmbeddingExtractor(config)
+            _extractor_path = path
+            return _extractor
+        except Exception as err:  # noqa: BLE001
+            log.warning("[speaker] model could not be loaded: %s", err)
+            return None
+
+
+def available() -> bool:
+    return _load() is not None
+
+
+def set_embedder(fn) -> None:  # noqa: ANN001
+    """Tests: replace the model with `fn(samples) -> vector` (None restores the real one)."""
+    global _test_embedder
+    _test_embedder = fn
+
+
+_test_embedder = None
+
+
+def embed(samples: np.ndarray) -> np.ndarray:
+    """A unit-length voiceprint of 16 kHz mono speech."""
+    if _test_embedder is not None:
+        v = np.asarray(_test_embedder(samples), dtype=np.float64)
+    else:
+        extractor = _load()
+        if extractor is None:
+            raise RuntimeError("speaker_model_unavailable")
+        stream = extractor.create_stream()
+        stream.accept_waveform(RATE, samples.astype(np.float32))
+        stream.input_finished()
+        v = np.asarray(extractor.compute(stream), dtype=np.float64)
+    norm = float(np.linalg.norm(v))
+    return v / norm if norm > 0 else v
+
+
+# ── per-call voiceprints (memory only) ──────────────────────────────
+
+
+@dataclass
+class Voiceprint:
+    vector: np.ndarray
+    speech_ms: float
+    updated: float
+
+
+@dataclass
+class Piece:
+    start_ms: float
+    end_ms: float
+    score: float | None  # None: too short to judge on its own
+    kept: bool
+
+    def as_json(self) -> dict:
+        return {
+            "startMs": round(self.start_ms),
+            "endMs": round(self.end_ms),
+            "score": None if self.score is None else round(self.score, 3),
+            "kept": self.kept,
+        }
+
+
+@dataclass
+class SpeakerDecision:
+    status: str  # enrolled | checked | learning (too little speech to enroll) | no_speech | unavailable
+    kept_ms: float = 0.0
+    muted_ms: float = 0.0
+    pieces: list[Piece] = field(default_factory=list)
+    threshold: float = 0.0
+    ms: float = 0.0
+
+    def as_json(self) -> dict:
+        return {
+            "status": self.status,
+            "keptMs": round(self.kept_ms),
+            "mutedMs": round(self.muted_ms),
+            "threshold": self.threshold,
+            "ms": round(self.ms, 1),
+            "pieces": [p.as_json() for p in self.pieces],
+        }
+
+
+_prints: OrderedDict[str, Voiceprint] = OrderedDict()
+_recent: OrderedDict[tuple[str, str], tuple[bytes, SpeakerDecision]] = OrderedDict()
+_last: dict[str, SpeakerDecision] = {}
+_store_lock = threading.Lock()
+
+
+def _purge(now: float) -> None:
+    for cid in [c for c, p in _prints.items() if now - p.updated > CALL_TTL_S]:
+        _prints.pop(cid, None)
+        _last.pop(cid, None)
+    while len(_prints) > MAX_CALLS:
+        cid, _ = _prints.popitem(last=False)
+        _last.pop(cid, None)
+    while len(_recent) > 64:
+        _recent.popitem(last=False)
+
+
+def forget(call_id: str) -> None:
+    with _store_lock:
+        _prints.pop(call_id, None)
+        _last.pop(call_id, None)
+        for key in [k for k in _recent if k[0] == call_id]:
+            _recent.pop(key, None)
+
+
+def last_decision(call_id: str) -> SpeakerDecision | None:
+    with _store_lock:
+        return _last.get(call_id)
+
+
+def reset() -> None:
+    with _store_lock:
+        _prints.clear()
+        _recent.clear()
+        _last.clear()
+
+
+# ── the check ───────────────────────────────────────────────────────
+
+
+def _segments(samples: np.ndarray) -> list[SpeechSegment]:
+    vad = VADS["silero"] if VADS["silero"].available() else VADS["energy"]
+    segs = vad.detect(samples, RATE, SEGMENTS).segments
+    if not segs and vad.name == "energy" and level_db(samples) > -45:
+        # The energy VAD measures speech against the clip's own quiet part; a clip that is speech
+        # from end to end has none. Judge it whole rather than call it silence.
+        segs = [SpeechSegment(0.0, len(samples) / RATE * 1000)]
+    return segs
+
+
+def _cut(samples: np.ndarray, seg: SpeechSegment) -> np.ndarray:
+    return samples[int(seg.start_ms * RATE / 1000) : int(seg.end_ms * RATE / 1000)]
+
+
+def _mute(samples: np.ndarray, pieces: list[Piece]) -> np.ndarray:
+    out = samples.copy()
+    fade = int(RATE * FADE_MS / 1000)
+    for p in pieces:
+        if p.kept:
+            continue
+        a, b = int(p.start_ms * RATE / 1000), min(len(out), int(p.end_ms * RATE / 1000))
+        gain = np.zeros(b - a, dtype=np.float32)
+        n = min(fade, (b - a) // 2)
+        if n:
+            gain[:n] = np.linspace(1, 0, n)
+            gain[-n:] = np.linspace(0, 1, n)
+        out[a:b] *= gain
+    return out
+
+
+def _decide(call_id: str, samples: np.ndarray) -> tuple[np.ndarray | None, SpeakerDecision]:
+    """The utterance with other voices muted (None: unchanged), and what was decided."""
+    limit = threshold()
+    segs = _segments(samples)
+    if not segs:
+        return None, SpeakerDecision("no_speech", threshold=limit)
+    lengths = [s.end_ms - s.start_ms for s in segs]
+    judged = [i for i, n in enumerate(lengths) if n >= MIN_JUDGE_MS]
+    with _store_lock:
+        known = _prints.get(call_id)
+
+    if known is None:
+        # First turn: the longest piece defines the caller; pieces that agree are enrolled with it.
+        pieces = [Piece(s.start_ms, s.end_ms, None, True) for s in segs]
+        if not judged or sum(lengths) < MIN_ENROLL_MS:
+            return None, SpeakerDecision("learning", sum(lengths), 0, pieces, limit)
+        longest = max(judged, key=lambda i: lengths[i])
+        ref = embed(_cut(samples, segs[longest]))
+        enroll = [longest]
+        for i in judged:
+            if i != longest:
+                score = float(embed(_cut(samples, segs[i])) @ ref)
+                pieces[i].score = score
+                if score >= limit:
+                    enroll.append(i)
+        pieces[longest].score = 1.0
+        enroll_ms = sum(lengths[i] for i in enroll)
+        vector = embed(np.concatenate([_cut(samples, segs[i]) for i in sorted(enroll)]))
+        with _store_lock:
+            _prints[call_id] = Voiceprint(vector, enroll_ms, time.time())
+        return None, SpeakerDecision("enrolled", sum(lengths), 0, pieces, limit)
+
+    pieces = []
+    scores: dict[int, float] = {}
+    for i in judged:
+        scores[i] = float(embed(_cut(samples, segs[i])) @ known.vector)
+    for i, seg in enumerate(segs):
+        if i in scores:
+            pieces.append(Piece(seg.start_ms, seg.end_ms, scores[i], scores[i] >= limit))
+        else:
+            # Too short to judge: follow the nearest judged piece; with none, keep (cannot tell).
+            nearest = min(scores, key=lambda j: abs(j - i), default=None)
+            pieces.append(Piece(seg.start_ms, seg.end_ms, None, nearest is None or scores[nearest] >= limit))
+    kept_ms = sum(p.end_ms - p.start_ms for p in pieces if p.kept)
+    muted_ms = sum(p.end_ms - p.start_ms for p in pieces if not p.kept)
+
+    # Pieces that clearly match refresh the voiceprint (slowly, so it cannot drift to someone else).
+    sure = [i for i, sc in scores.items() if sc >= limit + REFRESH_MARGIN]
+    with _store_lock:
+        if sure:
+            fresh = embed(np.concatenate([_cut(samples, segs[i]) for i in sure]))
+            v = known.vector * (1 - REFRESH_RATE) + fresh * REFRESH_RATE
+            known.vector = v / max(1e-12, float(np.linalg.norm(v)))
+            known.speech_ms += sum(lengths[i] for i in sure)
+        known.updated = time.time()
+        _prints.move_to_end(call_id)
+    decision = SpeakerDecision("checked", kept_ms, muted_ms, pieces, limit)
+    if muted_ms and not kept_ms:
+        # Nothing was the caller: true silence, so the recogniser reports nothing heard (the room
+        # noise left between muted pieces could otherwise be turned into words).
+        return np.zeros(len(samples), dtype=np.float32), decision
+    return (_mute(samples, pieces) if muted_ms else None), decision
+
+
+def check(call_id: str, wav: bytes) -> tuple[bytes, SpeakerDecision]:
+    """
+    The utterance with other people's voices muted, and the decision. Unchanged bytes when nothing
+    was muted. The same audio twice in one call (a prefetch, then the turn) gives the same answer
+    and enrolls once. Never raises: any failure passes the audio on unchanged ("unavailable").
+    """
+    started = time.perf_counter()
+    key = (call_id, hashlib.sha1(wav).hexdigest())
+    with _store_lock:
+        cached = _recent.get(key)
+        if cached is not None:
+            return cached
+    try:
+        if _test_embedder is None and not available():
+            return wav, SpeakerDecision("unavailable", threshold=threshold())
+        samples, rate = decode_wav(wav)
+        audio = samples if rate == RATE else resample(samples, rate, RATE)
+        muted, decision = _decide(call_id, audio)
+        out = wav if muted is None else to_wav(muted, RATE)
+    except Exception as err:  # noqa: BLE001
+        log.warning("[speaker] check failed, audio passed on unchanged: %s", err)
+        out, decision = wav, SpeakerDecision("unavailable", threshold=threshold())
+    decision.ms = (time.perf_counter() - started) * 1000
+    with _store_lock:
+        _recent[key] = (out, decision)
+        _last[call_id] = decision
+        _purge(time.time())
+    log.info(
+        "[speaker] %s: kept %.0f ms, muted %.0f ms, scores %s (%.0f ms)",
+        decision.status,
+        decision.kept_ms,
+        decision.muted_ms,
+        [p.as_json()["score"] for p in decision.pieces],
+        decision.ms,
+    )
+    return out, decision

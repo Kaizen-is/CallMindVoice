@@ -18,6 +18,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.datastructures import UploadFile
 
+from app.audio.speaker import last_decision as speaker_decision
 from app.auth import LoggedIn
 from app.engine.conversation import run_turn
 from app.jscompat import js_round, js_trim, utf16_slice
@@ -177,7 +178,8 @@ async def turn(request: Request, session: LoggedIn) -> Response:
                 send({"t": "error", "code": "stt"})
                 return
             stt_ms = js_round((time.perf_counter() - started) * 1000)
-            send({"t": "heard", "text": heard["text"]})
+            checked = speaker_decision(call_id) if not streamed else None
+            send({"t": "heard", "text": heard["text"], **({"speaker": checked.as_json()} if checked else {})})
             if heard["text"]:
                 filler = filler_for(agent, call_id, heard["text"], pick)
                 if filler:

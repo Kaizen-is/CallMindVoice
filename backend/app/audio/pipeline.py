@@ -17,6 +17,7 @@ Live flags (all off by default):
   SERVER_VAD                  off (default) | energy | silero: also trim live turns to speech
 """
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from app.audio import isolation as iso
+from app.audio import speaker
 from app.audio.dsp import highpass, keep_segments, level_db, normalize_gain, resample, to_wav
 from app.audio.types import AudioProcessingResult, StageResult, VadResult
 from app.audio.vad import VADS, VadSettings
@@ -300,14 +302,18 @@ async def prepare_for_stt(wav: bytes, route: str) -> bytes:
     return to_wav(result.samples, result.sample_rate)
 
 
-async def prepare_live(wav: bytes, route: str) -> bytes:
+async def prepare_live(wav: bytes, route: str, call_id: str | None = None) -> bytes:
     """
     `prepare_for_stt` for a live turn that must never fail because of preprocessing: an unexpected
     error passes the original audio on; a rejection (fallback "reject") becomes silence, which STT
     reports as nothing heard, so the agent asks again instead of acting on untrusted audio.
     """
     try:
-        return await prepare_for_stt(wav, route)
+        out = await prepare_for_stt(wav, route)
+        if call_id and speaker.enabled_for(route):
+            # Other people's voices muted, the caller's kept (SPEAKER_CHECK; see app/audio/speaker.py).
+            out, _ = await asyncio.to_thread(speaker.check, call_id, out)
+        return out
     except IsolationRejected:
         log.warning("[audio] %s turn rejected: voice isolation unavailable (fallback=reject)", route)
         return to_wav(np.zeros(0, dtype=np.float32), STT_RATE)

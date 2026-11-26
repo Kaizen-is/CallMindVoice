@@ -17,7 +17,7 @@ export function demoLang(value: unknown): DemoLang {
  */
 export type DemoEvent =
   | { t: 'call'; callId: string }
-  | { t: 'heard'; text: string }
+  | { t: 'heard'; text: string; speaker?: SpeakerCheck }
   | { t: 'reply'; text: string; lang: Locale; end: 'transfer' | null; ms?: Record<string, number> }
   /** The reply so far, grown by the next sentence about to be voiced. */
   | { t: 'more'; text: string }
@@ -34,3 +34,16 @@ export type DemoEvent =
   | { t: 'voice'; ok: false }
   | { t: 'error'; code: string }
   | { t: 'done' };
+
+/**
+ * What the server's speaker check did with a phrase (SPEAKER_CHECK; backend/app/audio/speaker.py):
+ * the caller's voice learned from their first turn, other people's voices muted before STT.
+ */
+export interface SpeakerCheck {
+  status: 'enrolled' | 'checked' | 'learning' | 'no_speech' | 'unavailable';
+  keptMs: number;
+  mutedMs: number;
+  threshold: number;
+  ms: number;
+  pieces: { startMs: number; endMs: number; score: number | null; kept: boolean }[];
+}

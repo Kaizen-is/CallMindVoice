@@ -1,0 +1,185 @@
+"""
+The speaker check (app/audio/speaker.py): the caller's voice learned from their first turn, other
+people's voices muted before STT. Real-voice tests use benchmarks/stt-uz (real people reading Uzbek)
+and the real TitaNet model (skipped without sherpa-onnx or the model); logic tests use a stand-in.
+"""
+
+import asyncio
+
+import numpy as np
+import pytest
+
+from app.audio import speaker
+from app.audio.dsp import to_wav
+from app.audio.pipeline import prepare_live
+from app.audio.vad import set_silero_session
+from app.config import REPO_ROOT
+from app.speech.wav import decode_wav, is_silent
+
+RATE = 16000
+
+
+@pytest.fixture(autouse=True)
+def _fresh(monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.delenv("SPEAKER_CHECK_THRESHOLD", raising=False)
+    monkeypatch.delenv("SPEAKER_MODEL", raising=False)
+    monkeypatch.setenv("SILERO_VAD_MODEL", "off")  # the energy VAD: these tests do not need onnxruntime
+    set_silero_session(None, "")
+    speaker.reset()
+    speaker.set_embedder(None)
+    yield
+    speaker.reset()
+    speaker.set_embedder(None)
+
+
+def voice(name: str, gain_db: float = 0.0) -> np.ndarray:
+    x, rate = decode_wav((REPO_ROOT / "benchmarks" / "stt-uz" / f"{name}.wav").read_bytes())
+    assert rate == RATE
+    x = x / max(1e-9, float(np.sqrt(np.mean(x**2)))) * 0.08
+    return (x * 10 ** (gain_db / 20)).astype(np.float32)
+
+
+def pause(ms: int) -> np.ndarray:
+    return (0.0005 * np.random.default_rng(ms).standard_normal(int(RATE * ms / 1000))).astype(np.float32)
+
+
+def wav(*parts: np.ndarray) -> bytes:
+    return to_wav(np.concatenate(parts), RATE)
+
+
+def real_model() -> None:
+    pytest.importorskip("sherpa_onnx")
+    if not speaker.available():
+        pytest.skip("models/speaker/nemo_en_titanet_small.onnx missing")
+
+
+def level(samples: np.ndarray, a_s: float, b_s: float) -> float:
+    seg = samples[int(a_s * RATE) : int(b_s * RATE)]
+    return float(np.sqrt(np.mean(seg**2))) if len(seg) else 0.0
+
+
+# ── real voices ─────────────────────────────────────────────────────
+
+
+def test_a_colleague_talking_after_the_caller_is_muted() -> None:
+    real_model()
+    _, first = speaker.check("call1", wav(pause(300), voice("03"), pause(300)))
+    assert first.status == "enrolled" and first.muted_ms == 0
+    caller, other = voice("04"), voice("08")  # 04 is a different person: re-enroll as 04 instead
+    speaker.reset()
+    speaker.check("call1", wav(pause(300), caller, pause(300)))
+    out, decision = speaker.check("call1", wav(pause(300), caller[: RATE * 3], pause(700), other, pause(300)))
+    assert decision.status == "checked"
+    samples, _ = decode_wav(out)
+    split = 0.3 + 3 + 0.7
+    assert level(samples, 0.4, 3.2) > 0.03  # the caller's words are still there
+    assert level(samples, split + 0.3, split + len(other) / RATE - 0.3) < 0.003  # the colleague is muted
+    assert decision.kept_ms > 2500 and decision.muted_ms > 3000
+
+
+def test_a_louder_background_voice_does_not_win() -> None:
+    real_model()
+    speaker.check("call2", wav(pause(300), voice("01"), pause(300)))
+    out, decision = speaker.check("call2", wav(pause(300), voice("06", gain_db=6), pause(300)))
+    assert decision.status == "checked" and decision.kept_ms == 0
+    assert is_silent(out)  # nothing for the recogniser to turn into words
+
+
+def test_the_caller_stays_heard_turn_after_turn() -> None:
+    real_model()
+    speaker.check("call3", wav(pause(300), voice("05")[: RATE * 3], pause(300)))
+    rest = voice("05")[RATE * 3 :]
+    for gain in (0, -8, 4):  # the same person, quieter and louder
+        source = wav(pause(300), rest * 10 ** (gain / 20), pause(300))
+        out, decision = speaker.check("call3", source)
+        assert decision.status == "checked" and decision.muted_ms == 0, decision.as_json()
+        assert out == source
+
+
+def test_calls_do_not_share_voiceprints() -> None:
+    real_model()
+    speaker.check("a", wav(voice("02")))
+    speaker.check("b", wav(voice("07")))
+    _, on_b = speaker.check("b", wav(voice("02")))
+    assert on_b.muted_ms > 0  # 02 is the caller of call a, not of call b
+
+
+# ── logic (stand-in voiceprints: the clip's dominant tone frequency) ──
+
+
+def tone(hz: float, ms: int, amp: float = 0.2) -> np.ndarray:
+    t = np.arange(int(RATE * ms / 1000)) / RATE
+    return (amp * np.sin(2 * np.pi * hz * t) * (0.7 + 0.3 * np.sin(2 * np.pi * 3 * t))).astype(np.float32)
+
+
+def fake_embed(samples: np.ndarray) -> np.ndarray:
+    spectrum = np.abs(np.fft.rfft(samples))
+    peak = np.argmax(spectrum[1:]) + 1
+    hz = peak * RATE / len(samples)
+    return np.array([np.cos(hz / 300), np.sin(hz / 300), 0.0])  # nearby pitches → similar vectors
+
+
+def test_first_turn_enrolls_and_mutes_nothing() -> None:
+    speaker.set_embedder(fake_embed)
+    source = wav(pause(200), tone(200, 2000), pause(400), tone(700, 1200), pause(200))
+    out, decision = speaker.check("c", source)
+    assert decision.status == "enrolled" and decision.muted_ms == 0 and out == source
+    scores = [p.score for p in decision.pieces if p.score is not None]
+    assert scores[0] == 1.0 and scores[1] < 0.4  # the longest piece defines the caller
+
+
+def test_too_little_speech_keeps_learning() -> None:
+    speaker.set_embedder(fake_embed)
+    _, decision = speaker.check("c", wav(pause(200), tone(200, 900), pause(200)))
+    assert decision.status == "learning"
+    _, decision = speaker.check("c", wav(pause(200), tone(200, 1800), pause(200)))
+    assert decision.status == "enrolled"
+
+
+def test_short_pieces_follow_their_neighbour() -> None:
+    speaker.set_embedder(fake_embed)
+    speaker.check("c", wav(pause(300), tone(200, 2000), pause(300)))
+    _, decision = speaker.check("c", wav(pause(200), tone(700, 1500), pause(700), tone(200, 400), pause(200)))
+    kept = [p.kept for p in decision.pieces]
+    assert kept == [False, False]  # the short piece follows the judged (muted) one next to it
+
+
+def test_a_prefetch_and_the_turn_enroll_once() -> None:
+    calls = []
+
+    def counting(samples: np.ndarray) -> np.ndarray:
+        calls.append(len(samples))
+        return fake_embed(samples)
+
+    speaker.set_embedder(counting)
+    source = wav(tone(200, 2000))
+    first = speaker.check("c", source)
+    n = len(calls)
+    assert speaker.check("c", source) == first and len(calls) == n
+
+
+def test_forget_and_failures_pass_audio_on() -> None:
+    speaker.set_embedder(fake_embed)
+    speaker.check("c", wav(pause(300), tone(200, 2000), pause(300)))
+    speaker.forget("c")
+    assert speaker.last_decision("c") is None
+
+    def broken(_samples: np.ndarray) -> np.ndarray:
+        raise RuntimeError("boom")
+
+    speaker.set_embedder(broken)
+    source = wav(tone(200, 2000))
+    out, decision = speaker.check("d", source)
+    assert out == source and decision.status == "unavailable"
+
+
+def test_live_turns_use_it_only_when_switched_on(monkeypatch) -> None:  # noqa: ANN001
+    speaker.set_embedder(fake_embed)
+    monkeypatch.delenv("SPEAKER_CHECK", raising=False)
+    asyncio.run(prepare_live(wav(tone(200, 2000)), "browser", "c"))
+    assert speaker.last_decision("c") is None
+    monkeypatch.setenv("SPEAKER_CHECK", "browser")
+    asyncio.run(prepare_live(wav(tone(200, 2000)), "browser", "c"))
+    assert speaker.last_decision("c").status == "enrolled"
+    asyncio.run(prepare_live(wav(tone(200, 2000)), "phone", "p"))
+    assert speaker.last_decision("p") is None  # the phone path is not part of this

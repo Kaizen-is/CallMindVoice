@@ -38,6 +38,22 @@ A short guide. Details, measurements and limits: `docs/audio-pipeline.md`.
 - **Settings:** `VOICE_ISOLATION_URL`, `VOICE_ISOLATION_BROWSER=1` / `VOICE_ISOLATION_PHONE=1`
   for live calls, `VOICE_ISOLATION_FALLBACK=original|reject`.
 
+## Speaker check — the caller's voice, not the loudest one
+
+- **What:** learns the caller's voice from their own first turn (no voice memo) and mutes
+  pieces of later phrases spoken by someone else, before speech recognition. Unlike voice
+  isolation it asks *who* speaks, so a louder colleague does not win. CPU only, ~11 ms per
+  second of audio.
+- **Model:** NVIDIA NeMo TitaNet small (40 MB, NeMo Toolkit licence, Apache-2.0), on sherpa-onnx:
+  `models/speaker/nemo_en_titanet_small.onnx`; code `backend/app/audio/speaker.py`.
+- **Accuracy (10 Uzbek speakers, 1 s pieces):** caller lowest score 0.47, others highest 0.52;
+  at the 0.40 threshold no caller speech muted, ~3% of other-voice pieces kept.
+- **Settings:** `SPEAKER_CHECK=browser` (off by default), `SPEAKER_CHECK_THRESHOLD=0.40`.
+  The Playground debug view (`?voiceDebug=1`) shows each phrase's pieces and scores.
+- **Limits:** the first turn only enrolls (nothing muted yet); two people speaking at the same
+  instant fall in one piece, kept or muted whole; pieces under 0.8 s follow their neighbour;
+  the voiceprint lives in memory for the call only. **Not authentication.**
+
 ## Turn gating — no turns from background speech
 
 - **Phone** (`telephony-bridge/bridge.py`): while the agent is thinking, the line is

@@ -173,6 +173,28 @@ checked transcripts:
   speaker is farther and reverberant, which the model is trained to treat as background, so
   room recordings may do better. Measure them in the lab.
 
+### Speaker check (26 Nov)
+
+Without a GPU, the answer to competing speakers is a speaker check rather than isolation
+(`backend/app/audio/speaker.py`, `SPEAKER_CHECK=browser`). It runs after the browser has sent a
+finished phrase and before STT:
+
+1. Split the phrase into speech pieces (Silero, else the energy VAD; a phrase that is speech
+   end to end is judged whole).
+2. First turn of the call: the longest piece defines the caller; pieces that agree with it
+   (score ≥ threshold) are enrolled together; nothing is muted.
+3. Later turns: each piece of ≥ 0.8 s gets a TitaNet voiceprint, compared with the caller's
+   (cosine). Below the threshold it is muted (15 ms fades). Shorter pieces follow the nearest
+   judged one. If nothing was the caller, the phrase becomes true silence, so STT hears nothing
+   and no LLM turn starts. Clear matches refresh the voiceprint slowly (20%).
+4. The prefetch and the turn send the same audio: the result is reused, enrollment happens once.
+
+Model choice, measured on the 10 benchmark speakers (equal error rate, 1 s / 1.5 s / 2 s pieces
+against an enrollment from the first half of each recording): TitaNet small 0.2% / 0% / 0%,
+ERes2Net 6.3% / 4.2% / 0.4%, ResNet34-LM 12.9% / 5.3% / 6.7%, CAM++-LM 23.8% / 16% / 14%.
+Caveat: each benchmark speaker used their own microphone, which helps; two people at one mic
+will score closer. Tune `SPEAKER_CHECK_THRESHOLD` with real office recordings.
+
 ### Silero in live browser calls (26 Nov)
 
 The same model now runs **in the browser** during Playground, demo and logistics calls, off

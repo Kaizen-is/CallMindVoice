@@ -22,6 +22,7 @@ import { playTtsStream } from '@/lib/tts-stream';
 import { decodePcm, speakWithBrowser, VoiceOut } from '@/app/demo/voice-out';
 import { IconHandset, IconHangUp } from '@/app/demo/icons';
 import { readCallEvents, type TurnDetail } from '@/lib/playground-shared';
+import type { SpeakerCheck } from '@/lib/demo-shared';
 import { ModelMenu } from '@/components/ui/model-menu';
 import {
   GEMINI_TTS,
@@ -338,6 +339,7 @@ export function Playground({
   const voiceDebugLog = useVoiceDebugLog(voiceDebugOn);
   /** Set below, once the live transcript exists: drops room words heard between turns. */
   const liveQuietResetRef = useRef<() => void>(() => {});
+  const [speakerCheck, setSpeakerCheck] = useState<SpeakerCheck | null>(null);
 
   const {
     voiceState,
@@ -752,6 +754,7 @@ export function Playground({
           rememberChat(selectedAgentId, event.callId);
         } else if (event.t === 'heard' && userMsgId) {
           heardBack = true;
+          setSpeakerCheck(event.speaker ?? null);
           live.reset();
           const heard = event.text.trim();
           setMessages((m) =>
@@ -1564,6 +1567,7 @@ export function Playground({
               getSpeakerReference={getSpeakerReference}
               getVadSnapshot={getVadSnapshot}
               level={voiceLevel}
+              speakerCheck={speakerCheck}
             />
           )}
           <Card>

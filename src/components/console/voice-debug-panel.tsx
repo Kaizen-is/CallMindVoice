@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Card } from '@/components/ui/primitives';
 import type { TurnPhase, VoiceDebugEvent } from '@/lib/voice/turn-gate';
 import type { NeuralVadSnapshot } from '@/lib/voice/neural-vad';
+import type { SpeakerCheck } from '@/lib/demo-shared';
 
 /**
  * Live voice debugging for the Playground (developer view, off by default):
@@ -71,6 +72,7 @@ export function VoiceDebugPanel({
   getSpeakerReference,
   getVadSnapshot,
   level,
+  speakerCheck,
 }: {
   events: VoiceDebugEvent[];
   getPhase: () => TurnPhase;
@@ -78,6 +80,8 @@ export function VoiceDebugPanel({
   getSpeakerReference: () => number;
   getVadSnapshot: () => NeuralVadSnapshot;
   level: number;
+  /** The server's speaker check on the last phrase (null: off or not yet). */
+  speakerCheck?: SpeakerCheck | null;
 }) {
   const [, tick] = useState(0);
   useEffect(() => {
@@ -111,6 +115,33 @@ export function VoiceDebugPanel({
         <dt className="text-ink-3">Voice isolation</dt>
         <dd className="text-right text-ink">browser: none (see Nutqni matnga lab)</dd>
       </dl>
+      <div className="mt-3 rounded-[10px] bg-surface-2 p-2.5 text-[12px]">
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-medium text-ink">Speaker check</span>
+          <span className="font-mono text-ink-2">
+            {speakerCheck ? speakerCheck.status : 'off / no phrase yet'}
+          </span>
+        </div>
+        {speakerCheck && speakerCheck.pieces.length > 0 && (
+          <>
+            <div className="mt-1 text-ink-3">
+              kept {(speakerCheck.keptMs / 1000).toFixed(1)} s · muted {(speakerCheck.mutedMs / 1000).toFixed(1)} s ·
+              threshold {speakerCheck.threshold.toFixed(2)} · {speakerCheck.ms.toFixed(0)} ms
+            </div>
+            <div className="mt-1 flex flex-wrap gap-1">
+              {speakerCheck.pieces.map((p, i) => (
+                <span
+                  key={i}
+                  title={`${(p.startMs / 1000).toFixed(1)}–${(p.endMs / 1000).toFixed(1)} s`}
+                  className={`rounded-full px-1.5 py-0.5 font-mono text-[10.5px] ${p.kept ? 'bg-success-soft text-success' : 'bg-danger-soft text-danger'}`}
+                >
+                  {p.score === null ? 'short' : p.score.toFixed(2)}
+                </span>
+              ))}
+            </div>
+          </>
+        )}
+      </div>
       <ul className="mt-3 max-h-56 space-y-0.5 overflow-y-auto font-mono text-[11px]">
         {events.map((e, i) => (
           <li key={`${e.at}-${i}`} className="flex justify-between gap-2">

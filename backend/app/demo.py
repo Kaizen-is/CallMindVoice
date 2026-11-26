@@ -785,7 +785,9 @@ def prefetch_heard(call_id: str, audio: bytes, lang: str, words: list[str] | Non
     """
 
     async def heard() -> Transcript:
-        return await transcribe(await prepare_live(audio, "browser"), language=lang, clean=True, vocabulary=words)
+        return await transcribe(
+            await prepare_live(audio, "browser", call_id), language=lang, clean=True, vocabulary=words
+        )
 
     task = asyncio.get_running_loop().create_task(heard())
     remember_prefetch(_heard, call_id, audio_key(audio, lang), task)
@@ -796,4 +798,4 @@ async def heard_in(call_id: str, audio: bytes, lang: str, words: list[str] | Non
     found = await take_prefetch(_heard, call_id, audio_key(audio, lang))
     if found is not None:
         return found
-    return await transcribe(await prepare_live(audio, "browser"), language=lang, clean=True, vocabulary=words)
+    return await transcribe(await prepare_live(audio, "browser", call_id), language=lang, clean=True, vocabulary=words)

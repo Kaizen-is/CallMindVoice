@@ -475,7 +475,7 @@ def prefetch_heard(call_id: str, audio: bytes, lang: str, engine: str, words: li
 
     async def heard() -> Transcript:
         return await transcribe(
-            await prepare_live(audio, "browser"), language=lang, clean=True, engine=engine, vocabulary=words
+            await prepare_live(audio, "browser", call_id), language=lang, clean=True, engine=engine, vocabulary=words
         )
 
     task = asyncio.get_running_loop().create_task(heard())
@@ -496,5 +496,5 @@ async def heard_in(call_id: str, audio: bytes, lang: str, engine: str, words: li
         except Exception:  # noqa: BLE001 - transcribe again below
             pass
     return await transcribe(
-        await prepare_live(audio, "browser"), language=lang, clean=True, engine=engine, vocabulary=words
+        await prepare_live(audio, "browser", call_id), language=lang, clean=True, engine=engine, vocabulary=words
     )
