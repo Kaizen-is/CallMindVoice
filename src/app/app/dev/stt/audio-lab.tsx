@@ -558,7 +558,9 @@ export function AudioLab({
       form.append('options', JSON.stringify(settings));
       const res = await fetch('/api/audio/process', { method: 'POST', body: form });
       if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        const body = (await res.json().catch(() => null)) as { error?: string } | null;
+        // No JSON at all: the backend never answered (it stopped, or the proxy gave up waiting).
+        if (!body) throw new Error(`${tx('noAnswer')} (HTTP ${res.status})`);
         const why = body.error ? tx(`why_${body.error}` as LabKey) : '';
         throw new Error(why && !why.startsWith('why_') ? why : `HTTP ${res.status} ${body.error ?? ''}`);
       }

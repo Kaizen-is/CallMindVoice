@@ -18,6 +18,7 @@ from app.audio import isolation as iso
 from app.audio import nearfield, store
 from app.audio.dsp import conservative_gain, from_pcm16, highpass, level_db, peak_db, resample, to_wav, trim_edges
 from app.audio.pipeline import ProcessingOptions, prepare_for_stt, prepare_live, run_pipeline
+from app.audio.types import StageResult
 from app.audio.vad import EnergyVad, SileroStream, SileroVad, VadSettings, set_silero_session
 from app.auth import COOKIE, encode_session
 from app.speech.wav import decode_wav, is_silent
@@ -461,3 +462,27 @@ def test_real_silero_runs_far_faster_than_real_time(monkeypatch) -> None:  # noq
     started = time.perf_counter()
     silero.detect(audio, RATE)
     assert time.perf_counter() - started < 0.2 * len(audio) / RATE
+
+
+def test_profiles_of_one_request_share_each_model_stage(monkeypatch) -> None:  # noqa: ANN001
+    calls = []
+
+    async def fake_isolate(x, rate, model, post, call_id=None):  # noqa: ANN001, ANN202
+        calls.append(len(x))
+        await asyncio.sleep(0.01)
+        return x * 0.5, StageResult("voice_isolation", "ran", 1.0, provider="nearfield", sample_rate_out=rate)
+
+    monkeypatch.setattr(iso, "isolate", fake_isolate)
+    x = voice(600)
+    shared: dict = {}
+
+    async def both() -> list:
+        opts = ProcessingOptions(vad="off")
+        return await asyncio.gather(
+            run_pipeline(x, RATE, opts.for_profile("isolation"), shared=shared),
+            run_pipeline(x, RATE, opts.for_profile("combined"), shared=shared),
+        )
+
+    a, b = asyncio.run(both())
+    assert len(calls) == 1  # computed once, used by both
+    assert np.allclose(a.listen, x * 0.5) and b.stage("voice_isolation").status == "ran"

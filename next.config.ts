@@ -87,6 +87,11 @@ const nextConfig: NextConfig = {
     };
   },
   experimental: {
+    // How long the rewrites above wait for the Python backend (Next.js default: 30 s). The STT
+    // page's Audio Processing Lab runs every profile on files of up to 120 s; on a CPU that can take
+    // over a minute (voice isolation ~0.15-0.35 s per second of audio, plus DeepFilterNet3).
+    // Streamed replies (the Playground turn, /api/stream) are unaffected: they answer at once.
+    proxyTimeout: 180_000,
     // Server Actions handle multi-megabyte knowledge-base uploads.
     serverActions: {
       bodySizeLimit: '25mb',

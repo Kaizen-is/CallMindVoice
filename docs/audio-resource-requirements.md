@@ -196,6 +196,15 @@ so the average is far lower (~0.1 core per call), but the peak is one core per c
 | 2 | 5.2 ms | 8.1 ms | 11.3 ms | 0 of 2000 | 0.48 |
 | 3 | 5.3 ms | 8.3 ms | 10.6 ms | 0 of 3000 | 0.76 |
 
+**Fast and slow cores.** The i5-14400 has 6 fast and 4 slow cores; one Nearfield thread runs at
+0.14 s per second of audio on a fast core and up to 0.35 s on a slow one, depending on where Windows
+puts it. The tables above ran on fast cores. Server CPUs with one kind of core don't vary like this.
+
+**The lab** runs all five profiles of a file at once and computes each model once. A 59 s, 48 kHz
+file took 24 s in the browser (it took over 45 s one profile after another). The site's proxy now
+waits up to 180 s for the API (`proxyTimeout` in `next.config.ts`); at the 30 s default, a minute-long
+file failed with HTTP 500.
+
 **Memory:** 48 MB at start, **208 MB** with the three models loaded, **478 MB peak** after the
 3-call runs (onnxruntime and sherpa-onnx keep per-thread buffers). The call state itself is ~130 KB.
 **Disk:** Nearfield 2.4 MB, TitaNet 38.4 MB, Silero 2.1 MB.

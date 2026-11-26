@@ -138,6 +138,20 @@ class PipelineOutput(AudioProcessingResult):
     listen_rate: int = 0
 
 
+async def _once(shared: dict | None, key: str, make) -> tuple[np.ndarray, StageResult]:  # noqa: ANN001
+    """
+    Run a model stage once per `shared` dict: profiles of one lab request that feed it the same audio
+    (isolation for "isolation" and "combined", say) await the same task instead of running it again.
+    """
+    if shared is None:
+        return await make()
+    task = shared.get(key)
+    if task is None:
+        task = shared[key] = asyncio.ensure_future(make())
+    out, stage = await task
+    return out, replace(stage, notes=list(stage.notes))
+
+
 async def run_pipeline(
     samples: np.ndarray,
     sample_rate: int,
@@ -147,10 +161,12 @@ async def run_pipeline(
     fallback: str = "original",
     lab: bool = False,
     call_id: str | None = None,
+    shared: dict | None = None,
 ) -> PipelineOutput:
     """
     Run `opts.profile` on mono float samples. Never raises for a failing optional stage, except
-    IsolationRejected under the "reject" fallback.
+    IsolationRejected under the "reject" fallback. `shared`: one dict for all profiles of the same
+    clip and options, so each model stage runs once (they must agree on the stages before it).
     """
     started = time.perf_counter()
     stages: list[StageResult] = []
@@ -229,7 +245,12 @@ async def run_pipeline(
     if not opts.voice_isolation:
         stages.append(StageResult("voice_isolation", "disabled", provider="nearfield"))
     else:
-        x, stage = await iso.isolate(x, sample_rate, opts.isolation_model, opts.isolation_post, call_id=call_id)
+        x_in, rate_in = x, sample_rate
+        x, stage = await _once(
+            shared,
+            f"isolation:{opts.isolation_model}:{opts.isolation_post}",
+            lambda: iso.isolate(x_in, rate_in, opts.isolation_model, opts.isolation_post, call_id=call_id),
+        )
         stages.append(stage)
         if stage.status != "ran" and fallback == "reject":
             raise IsolationRejected(stage.error or stage.status)
@@ -241,7 +262,9 @@ async def run_pipeline(
     if not opts.enhancement:
         stages.append(StageResult("enhancement", "disabled", provider="deepfilternet3"))
     else:
-        x, stage = await enh.enhance(x, sample_rate)
+        x_in, rate_in = x, sample_rate
+        after = "isolation" if opts.voice_isolation else "conditioning"
+        x, stage = await _once(shared, f"enhancement:{after}", lambda: enh.enhance(x_in, rate_in))
         stages.append(stage)
         sample_rate = stage.sample_rate_out or sample_rate
         if keep and stage.status == "ran":
