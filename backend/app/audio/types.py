@@ -123,7 +123,9 @@ class VoiceIsolationProcessor(Protocol):
 
     def available(self) -> bool: ...
 
-    async def process_clip(self, samples: np.ndarray, sample_rate: int) -> tuple[np.ndarray, StageResult]: ...
+    async def process_clip(
+        self, samples: np.ndarray, sample_rate: int, *, lab: bool = False
+    ) -> tuple[np.ndarray, StageResult]: ...
 
 
 class VADProcessor(Protocol):

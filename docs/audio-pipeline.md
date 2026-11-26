@@ -145,6 +145,34 @@ API: `GET /api/audio/capabilities`, `POST /api/audio/process` (multipart `file`
 = 16-bit WAV at its own rate, `options` = JSON), `GET /api/audio/clip/{token}`.
 `POST /api/speech/stt` is unchanged.
 
+### Voice isolation measured (26 Nov)
+
+Inworld Voice Isolator v1 (offline model), installed on the dev PC (`.voice-isolator/`,
+CPU PyTorch 2.15) and run through the backend's own provider and sidecar. Three pairs of
+real speakers from `benchmarks/stt-uz` at the same speech level, the "other voice" mixed
+over the whole caller phrase at the given level; WER by the local Zipformer STT against the
+checked transcripts:
+
+| Scene | Word error rate before → after | SI-SDR to the caller before → after |
+|---|---|---|
+| Caller alone | 20.4% → 20.4% (no harm) | identical → 34 dB (near-transparent) |
+| Other voice 6 dB quieter | **68% → 32%** | 6.0 → 15.3 dB |
+| Other voice equally loud | 84% → 71% (1 of 3 pairs fixed) | 0.1 → 4.3 dB |
+| Other voice 6 dB louder | 112% → 117% (worse: it kept the other voice) | −5.9 → −16.4 dB |
+| Other voice alone (caller silent) | level −0.1 dB; STT heard 28 → 28 words | — |
+
+- It helps clearly when the caller is the louder voice, which is the usual case at the mic.
+- It keeps the **loudest** voice: a louder background speaker wins, and a background speaker
+  on their own is kept, not removed. Speech while the caller is silent is the turn gate's job,
+  not isolation's.
+- Speed: **6.6× slower than real time** on this 16-core CPU (37 s for a 5.6 s phrase; the
+  realtime model and 16 threads are no faster). Live use needs an NVIDIA GPU; on a CPU the
+  live 1.5 s limit falls back to the original audio every time. The lab waits up to 180 s
+  (`VOICE_ISOLATION_LAB_TIMEOUT_MS`).
+- Caveats: three pairs only, and both voices are close-mic recordings; a real background
+  speaker is farther and reverberant, which the model is trained to treat as background, so
+  room recordings may do better. Measure them in the lab.
+
 ### Silero in live browser calls (26 Nov)
 
 The same model now runs **in the browser** during Playground, demo and logistics calls, off

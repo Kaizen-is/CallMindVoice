@@ -85,7 +85,13 @@ class IsolationRejected(Exception):
 
 
 async def run_pipeline(
-    samples: np.ndarray, sample_rate: int, opts: ProcessingOptions, *, keep=None, fallback: str = "original"
+    samples: np.ndarray,
+    sample_rate: int,
+    opts: ProcessingOptions,
+    *,
+    keep=None,
+    fallback: str = "original",
+    lab: bool = False,
 ) -> AudioProcessingResult:
     """
     Run the stages on mono float samples. `keep(stage, samples, rate)` is called with each stage's
@@ -171,7 +177,7 @@ async def run_pipeline(
         if fallback == "reject":
             raise IsolationRejected(stage.error)
     else:
-        x, stage = await provider.process_clip(x, sample_rate)
+        x, stage = await provider.process_clip(x, sample_rate, lab=lab)
         stages.append(stage)
         if stage.status != "ran" and fallback == "reject":
             raise IsolationRejected(stage.error)

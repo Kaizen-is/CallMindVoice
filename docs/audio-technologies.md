@@ -29,8 +29,12 @@ A short guide. Details, measurements and limits: `docs/audio-pipeline.md`.
   suppresses others. It keeps the **loudest** voice; it does not know who the caller is.
 - **Where:** a separate service, `backend/tools/voice_isolator_sidecar.py`; the backend
   calls it at `VOICE_ISOLATION_URL`.
-- **Needs:** PyTorch and the model weights (downloaded from Hugging Face on first start).
-- **Status:** written, **not installed or run yet**.
+- **Needs:** PyTorch and the model weights (about 490 MB, downloaded from Hugging Face on first
+  start, checksum-checked). Setup steps: top of `backend/tools/voice_isolator_sidecar.py`.
+- **Status:** installed and measured on the dev PC (26 Nov, `.voice-isolator/`). Word errors
+  with a quieter second voice fell from 68% to 32%; no harm to a lone caller; a *louder*
+  second voice wins; a second voice alone is not removed. **6.6× slower than real time on a
+  CPU**: live calls need an NVIDIA GPU. Results: `docs/audio-pipeline.md`.
 - **Settings:** `VOICE_ISOLATION_URL`, `VOICE_ISOLATION_BROWSER=1` / `VOICE_ISOLATION_PHONE=1`
   for live calls, `VOICE_ISOLATION_FALLBACK=original|reject`.
 

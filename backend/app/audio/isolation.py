@@ -23,6 +23,7 @@ import logging
 import time
 from urllib.parse import urljoin
 
+import httpx
 import numpy as np
 
 from app import http
@@ -34,11 +35,17 @@ from app.speech.wav import decode_wav
 log = logging.getLogger("callmind.audio.isolation")
 
 
-def timeout_s() -> float:
+def timeout_s(lab: bool = False) -> float:
+    """
+    How long to wait for the isolator. Live turns (VOICE_ISOLATION_TIMEOUT_MS, 1.5 s) must not keep a
+    caller waiting; the STT lab (VOICE_ISOLATION_LAB_TIMEOUT_MS, 180 s) is offline analysis. Measured
+    26 Nov: on a 16-core desktop CPU the model runs at about 7x real time, so live use needs a GPU.
+    """
+    name, default = ("VOICE_ISOLATION_LAB_TIMEOUT_MS", "180000") if lab else ("VOICE_ISOLATION_TIMEOUT_MS", "1500")
     try:
-        return max(0.2, int(env("VOICE_ISOLATION_TIMEOUT_MS", "1500")) / 1000)
+        return max(0.2, int(env(name, default)) / 1000)
     except ValueError:
-        return 1.5
+        return int(default) / 1000
 
 
 class InworldSidecar:
@@ -54,7 +61,9 @@ class InworldSidecar:
     def available(self) -> bool:
         return bool(env("VOICE_ISOLATION_URL"))
 
-    async def process_clip(self, samples: np.ndarray, sample_rate: int) -> tuple[np.ndarray, StageResult]:
+    async def process_clip(
+        self, samples: np.ndarray, sample_rate: int, *, lab: bool = False
+    ) -> tuple[np.ndarray, StageResult]:
         stage = StageResult(
             "voice_isolation",
             "failed",
@@ -78,10 +87,12 @@ class InworldSidecar:
                 url,
                 files=[("file", ("speech.wav", to_wav(audio, rate), "audio/wav"))],
                 data={"model": self.model},
-                timeout=timeout_s(),
+                timeout=timeout_s(lab),
             )
             if not res.is_success:
                 raise RuntimeError(f"isolator_{res.status_code}")
+            if res.headers.get("x-rtf"):
+                stage.notes.append(f"model time {res.headers['x-rtf']}x real time")
             out, out_rate = decode_wav(res.content)
             out = resample(out, out_rate, sample_rate)
             # Same length as the input, so the original and isolated waveforms line up.
@@ -95,6 +106,8 @@ class InworldSidecar:
             return out.astype(np.float32), stage
         except Exception as err:  # noqa: BLE001
             stage.error = str(err) or type(err).__name__
+            if isinstance(err, httpx.TimeoutException):
+                stage.error = f"timeout after {timeout_s(lab):g} s"
             stage.sample_rate_out = sample_rate
             log.warning("[isolation] %s failed: %s", self.name, stage.error)
             return samples, stage

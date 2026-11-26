@@ -109,7 +109,7 @@ async def process(request: Request, session: LoggedIn) -> Response:
     def keep(stage: str, audio, sample_rate: int) -> None:  # noqa: ANN001
         clips[stage] = {"token": store.put(owner, to_wav(audio, sample_rate)), "sampleRate": sample_rate}
 
-    result = await run_pipeline(samples, rate, opts, keep=keep)
+    result = await run_pipeline(samples, rate, opts, keep=keep, lab=True)
     for stage in result.stages:
         stage_clip = {"noise_suppression": "denoised", "voice_isolation": "isolated"}.get(stage.name)
         if stage_clip and stage_clip in clips:
