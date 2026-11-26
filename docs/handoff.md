@@ -308,7 +308,8 @@ database; `CALLMIND_DOTENV=0`). With the API running locally, the site's
 3. BRB's limit, measured 23 Nov: 20 requests per 60 s for TTS and, separately, for STT
    (`docs/brb-speech-api.md`, section 6) — about one live call at a time. Ask BRB for
    more for live calls, and whether there will be a production URL (today's is `-test`).
-4. Audio pipeline and turn gating (25 Nov, `docs/audio-pipeline.md`): background speech
+4. Browser voice calls: how they work now and their limits: `docs/voice-architecture.md`.
+   Audio pipeline and turn gating (25 Nov, `docs/audio-pipeline.md`): background speech
    while the agent thinks no longer cancels or becomes a turn — in `bridge.py` only, so
    the phone gets it with the switch in item 1. Voice isolation (Inworld sidecar) and
    Silero VAD are wired up but need installing; then measure with real recordings in the
