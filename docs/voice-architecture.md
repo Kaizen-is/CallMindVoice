@@ -78,8 +78,11 @@ flowchart TD
    - **Later turns:** each piece of 0.8 s or more is scored against the voiceprint (cosine). Below
      0.40 it is muted; shorter pieces follow their nearest scored neighbour. If no piece is the
      caller, the phrase becomes silence, so STT hears nothing and no LLM turn starts.
-   - Clear matches refresh the voiceprint slowly. The prefetch and the turn send the same audio;
-     the result is reused, so it is enrolled once.
+   - Clear matches refresh the voiceprint slowly.
+   - A prefetch (the phrase sent ahead at a pause) runs isolation and the speaker check in full but
+     changes no call state: what it would learn (the voiceprint, a refresh, the isolation snapshot,
+     the decision shown) is held (`app/audio/callstate.py`) and applied only when the turn uses
+     that very prefetch. A prefix holding a colleague's words is never learned as the caller.
    - The decision (pieces, scores, kept/muted time) goes back to the page with the `heard` event
      and shows in the Playground debug view.
 6. **STT:** `transcribe(clean=True)` → CleanVoice noise suppression if `DENOISE_URL` is set → the

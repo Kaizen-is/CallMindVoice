@@ -285,7 +285,7 @@ async def run_pipeline(
         )
     elif sample_rate != STT_RATE:
         t = time.perf_counter()
-        x = resample(x, sample_rate, STT_RATE)
+        x = await asyncio.to_thread(resample, x, sample_rate, STT_RATE)
         stages.append(
             StageResult(
                 "resample",
@@ -317,7 +317,7 @@ async def run_pipeline(
     else:
         t = time.perf_counter()
         settings = VadSettings(min_speech_ms=opts.min_speech_ms, min_silence_ms=opts.end_silence_ms, pad_ms=opts.pad_ms)
-        vad = detector.detect(x, sample_rate, settings)
+        vad = await asyncio.to_thread(detector.detect, x, sample_rate, settings)  # Silero: CPU work
         stages.append(
             StageResult(
                 "vad",
@@ -385,6 +385,16 @@ def live_options(route: str) -> ProcessingOptions | None:
     )
 
 
+def voice_filter_on(route: str) -> bool:
+    """
+    Whether live turns of `route` lose other people's voices before STT (voice isolation or the
+    speaker check). Words a streaming model transcribed from the raw microphone skip both, so a
+    page that streams must send the audio instead while this is on.
+    """
+    opts = live_options(route)
+    return bool(opts and opts.voice_isolation) or speaker.enabled_for(route)
+
+
 async def prepare_for_stt(wav: bytes, route: str, call_id: str | None = None) -> bytes:
     """
     A live turn's utterance before STT. With every flag off (the default) this returns `wav` itself.
@@ -430,4 +440,7 @@ async def prepare_live(wav: bytes, route: str, call_id: str | None = None) -> by
         return to_wav(np.zeros(0, dtype=np.float32), STT_RATE)
     except Exception as err:  # noqa: BLE001
         log.warning("[audio] %s turn preprocessing failed, original audio used: %s", route, err)
+        if call_id and speaker.enabled_for(route):
+            # Still mute the voices that are not the caller's (check never raises).
+            wav, _ = await asyncio.to_thread(speaker.check, call_id, wav)
         return wav

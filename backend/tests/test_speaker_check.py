@@ -217,3 +217,43 @@ def test_verify_says_unknown_when_it_cannot_tell() -> None:
     short = speaker.verify("v3", wav(pause(200), tone(700, 300), pause(200)))
     assert short.verdict == "unknown" and short.reason == "too_short"
     assert speaker.verify("v3", wav(tone(700, 900))).verdict == "other"
+
+
+def test_a_prefetched_prefix_teaches_nothing_unless_the_turn_uses_it(monkeypatch) -> None:  # noqa: ANN001
+    # The page sends a phrase ahead at every pause. A prefix that is a colleague's words (the
+    # caller has not started yet) must not become "the caller"; only the phrase the turn uses does.
+    from app import playground_voice as pv
+
+    speaker.set_embedder(fake_embed)
+    monkeypatch.setenv("SPEAKER_CHECK", "browser")
+
+    async def transcribe(audio: bytes, **kw):  # noqa: ANN003
+        return {"text": "x", "engine": "gapi", "language": "uz"}
+
+    monkeypatch.setattr(pv, "transcribe", transcribe)
+    colleague = wav(pause(200), tone(700, 1800), pause(200))
+    phrase = wav(pause(200), tone(700, 1800), pause(400), tone(200, 4000), pause(200))
+
+    async def main() -> None:
+        pv.prefetch_heard("c", colleague, "uz", "gapi")
+        await asyncio.sleep(0)
+        await pv._heard["c"]["transcript"]  # the prefix ran in full...
+        assert speaker.last_decision("c") is None  # ...and changed nothing
+        await pv.heard_in("c", phrase, "uz", "gapi")  # another phrase: checked afresh
+
+    asyncio.run(main())
+    pv._heard.clear()
+    assert speaker.last_decision("c").status == "enrolled"
+    # The caller is the 4 s voice of the real phrase, not the colleague of the prefix.
+    _, later = speaker.check("c", wav(pause(200), tone(200, 2000), pause(200)))
+    assert later.kept_ms > 0 and later.muted_ms == 0
+
+    # A prefetch the turn does use applies what it learned.
+    speaker.reset()
+
+    async def used() -> None:
+        pv.prefetch_heard("d", phrase, "uz", "gapi")
+        await pv.heard_in("d", phrase, "uz", "gapi")
+
+    asyncio.run(used())
+    assert speaker.last_decision("d").status == "enrolled"

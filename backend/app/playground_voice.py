@@ -21,6 +21,7 @@ import regex as re
 from fastapi.responses import StreamingResponse
 
 from app import background
+from app.audio import callstate
 from app.audio.pipeline import prepare_live
 from app.catalog import VOICES
 from app.engine.conversation import agent_target
@@ -196,7 +197,8 @@ def _b64(pcm: bytes) -> str:
 
 # ── one turn at a time per call ─────────────────────────────────────
 
-_busy: set[str] = set()
+_busy: dict[str, float] = {}  # call id → when its turn claimed it
+BUSY_EXPIRES_S = 120.0  # a turn whose stream never started (client gone first) frees the call after this
 _fillers: dict[str, int] = {}
 _heard: dict[str, dict[str, Any]] = {}
 _warmed: set[str] = set()
@@ -204,14 +206,15 @@ _warmed: set[str] = set()
 
 def claim_call(call_id: str) -> bool:
     """Two turns in flight would interleave the transcript."""
-    if call_id in _busy:
+    claimed = _busy.get(call_id)
+    if claimed is not None and time.time() - claimed < BUSY_EXPIRES_S:
         return False
-    _busy.add(call_id)
+    _busy[call_id] = time.time()
     return True
 
 
 def release_call(call_id: str) -> None:
-    _busy.discard(call_id)
+    _busy.pop(call_id, None)
 
 
 # ── the agent's voice ───────────────────────────────────────────────
@@ -471,13 +474,22 @@ def _quiet(task: asyncio.Task) -> None:
 
 
 def prefetch_heard(call_id: str, audio: bytes, lang: str, engine: str, words: list[str] | None = None) -> None:
-    """Start transcribing a phrase the page offered at an early pause (`words`: names and terms to expect)."""
+    """
+    Start transcribing a phrase the page offered at an early pause (`words`: names and terms to
+    expect). What voice isolation and the speaker check would learn from it is held back
+    (app/audio/callstate.py) and applied only if the turn then uses this very phrase: a prefix
+    that held a colleague's words, or one of several prefixes of one phrase, teaches nothing.
+    """
 
-    async def heard() -> Transcript:
-        return await transcribe(
-            await prepare_live(audio, "browser", call_id), language=lang, clean=True, engine=engine, vocabulary=words
-        )
+    async def heard() -> tuple[Transcript, list[callstate.Change]]:
+        with callstate.held() as changes:
+            prepared = await prepare_live(audio, "browser", call_id)
+        transcript = await transcribe(prepared, language=lang, clean=True, engine=engine, vocabulary=words)
+        return transcript, changes
 
+    old = _heard.pop(call_id, None)
+    if old:
+        old["transcript"].cancel()  # superseded by a longer prefix
     task = asyncio.get_running_loop().create_task(heard())
     task.add_done_callback(_quiet)
     _heard[call_id] = {"key": _audio_key(audio, lang, engine), "at": time.time(), "transcript": task}
@@ -492,9 +504,14 @@ async def heard_in(call_id: str, audio: bytes, lang: str, engine: str, words: li
     entry = _heard.pop(call_id, None)
     if entry and entry["key"] == _audio_key(audio, lang, engine) and time.time() - entry["at"] < PREFETCH_TTL_S:
         try:
-            return await entry["transcript"]
+            transcript, changes = await entry["transcript"]
         except Exception:  # noqa: BLE001 - transcribe again below
             pass
+        else:
+            callstate.apply(changes)
+            return transcript
+    elif entry:
+        entry["transcript"].cancel()  # another phrase: nothing of it is used
     return await transcribe(
         await prepare_live(audio, "browser", call_id), language=lang, clean=True, engine=engine, vocabulary=words
     )

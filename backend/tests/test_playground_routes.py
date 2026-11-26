@@ -348,3 +348,26 @@ def test_stream_sends_heartbeat_events_and_pings(monkeypatch: pytest.MonkeyPatch
     assert heartbeat.startswith('data: {"type":"heartbeat","at":"') and heartbeat.endswith('Z"}\n\n')
     assert event == 'data: {"type":"call.started","callId":"cal_1"}\n\n'
     assert ping == ": ping\n\n"
+
+
+def test_streamed_words_give_way_to_the_audio_when_voices_are_filtered(api, sql, monkeypatch) -> None:  # noqa: ANN001
+    # A streaming model hears the raw microphone, colleagues included; with voice isolation or the
+    # speaker check on, the phrase's audio is what counts (and the call says so up front).
+    agent_id = _seed_agent(sql)
+    events = _events(api.post("/playground/call", json={"agentId": agent_id, "lang": "uz"}))
+    assert events[0]["voiceFilter"] is False
+    monkeypatch.setenv("SPEAKER_CHECK", "browser")
+    events = _events(api.post("/playground/call", json={"agentId": agent_id, "lang": "uz"}))
+    assert events[0]["voiceFilter"] is True
+    call_id = events[0]["callId"]
+    heard: list[int] = []
+
+    async def transcribe(audio: bytes, **kw):  # noqa: ANN003
+        heard.append(len(audio))
+        return {"text": "Rahmat", "engine": "scribe_live", "language": "uz"}
+
+    monkeypatch.setattr(pv, "transcribe", transcribe)
+    form = {"callId": call_id, "lang": "uz", "sttEngine": "scribe_live", "text": "Rahmat, hamkasbim gapiryapti"}
+    events = _events(api.post("/playground/turn", data=form, files={"audio": ("phrase.wav", WAV, "audio/wav")}))
+    assert events[0]["t"] == "heard" and events[0]["text"] == "Rahmat"
+    assert len(heard) == 1

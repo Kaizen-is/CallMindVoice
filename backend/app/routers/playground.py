@@ -21,9 +21,10 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.datastructures import UploadFile
 
+from app.audio import callstate, speaker
 from app.audio import isolation as iso
-from app.audio import speaker
-from app.audio.pipeline import prepare_for_stt
+from app.audio.dsp import to_wav
+from app.audio.pipeline import live_options, voice_filter_on
 from app.audio.speaker import last_decision as speaker_decision
 from app.auth import LoggedIn
 from app.engine.conversation import run_turn
@@ -59,6 +60,7 @@ from app.playground_voice import (
 from app.rag.text import detect_language
 from app.speech.numbers import uzbek_numbers_to_digits
 from app.speech.vocabulary import recognition_words
+from app.speech.wav import decode_wav
 
 router = APIRouter(prefix="/playground")
 
@@ -101,7 +103,9 @@ async def call(request: Request, session: LoggedIn) -> Response:
     warm_fillers(agent, lang, pick)
 
     async def work(send: Send, signal: Signal) -> None:
-        send({"t": "call", "callId": call_id})
+        # voiceFilter: other voices are removed on the server, so a streaming model's words (heard
+        # from the raw microphone) must not stand in for the audio.
+        send({"t": "call", "callId": call_id, "voiceFilter": voice_filter_on("browser")})
         text = await playground_opening(agent, lang)
         if not text:
             # No greeting saved: the line is simply open for the caller to speak first.
@@ -134,6 +138,8 @@ async def turn(request: Request, session: LoggedIn) -> Response:
     # phrase then arrives as text and needs no STT pass here.
     streamed = utf16_slice(js_trim(_string(form.get("text"))), 0, 2000)
     has_audio = isinstance(audio, UploadFile) and 0 < (audio.size or 0) <= MAX_AUDIO_BYTES
+    if streamed and has_audio and voice_filter_on("browser"):
+        streamed = ""  # the raw words hold other people's voices: transcribe the filtered audio
     if not streamed and not has_audio:
         return _error("bad_audio", 400)
     owned = owned_playground_call(tenant_id, call_id)
@@ -273,9 +279,27 @@ async def verify(request: Request, session: LoggedIn) -> Response:
     if not speaker.enabled_for("browser"):
         return JSONResponse({"verdict": "unknown", "reason": "speaker_check_off"})
     raw = await audio.read()
-    isolated = await prepare_for_stt(raw, "browser", call_id) if iso.primed(call_id) else raw
-    verdict = await asyncio.to_thread(speaker.verify, call_id, isolated)
-    if isolated is not raw and verdict.reason == "too_short":
+    try:
+        verdict = await _whose_voice(call_id, raw)
+    except Exception as err:  # noqa: BLE001 - uncertain lets the interruption through, as before
+        log.warning("[playground] interruption check failed: %s", err)
+        verdict = speaker.Verdict("unknown", reason="failed")
+    return JSONResponse(verdict.as_json(), headers={"Cache-Control": "no-store"})
+
+
+async def _whose_voice(call_id: str, raw: bytes) -> speaker.Verdict:
+    isolated: bytes | None = None
+    opts = live_options("browser")
+    if opts and opts.voice_isolation and iso.primed(call_id):
+        samples, rate = decode_wav(raw)
+        # Isolation only (no server VAD: its "no speech" is not isolation's doing), and read-only:
+        # a call dropped meanwhile is not primed from this clip.
+        with callstate.held():
+            out, stage = await iso.isolate(samples, rate, opts.isolation_model, opts.isolation_post, call_id)
+        if stage.status == "ran":
+            isolated = to_wav(out, iso.RATE)
+    verdict = await asyncio.to_thread(speaker.verify, call_id, isolated if isolated is not None else raw)
+    if isolated is not None and verdict.reason == "too_short":
         # Isolation left (almost) nothing of a voice that is clearly there: a voice further away
         # than the caller, so not them.
         before = await asyncio.to_thread(speaker.verify, call_id, raw)
@@ -283,7 +307,7 @@ async def verify(request: Request, session: LoggedIn) -> Response:
             verdict = speaker.Verdict(
                 "other", before.score, "removed_by_isolation", before.speech_ms, verdict.ms + before.ms
             )
-    return JSONResponse(verdict.as_json(), headers={"Cache-Control": "no-store"})
+    return verdict
 
 
 @router.post("/end")

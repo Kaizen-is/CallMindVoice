@@ -24,7 +24,7 @@ from collections import OrderedDict
 
 import numpy as np
 
-from app.audio import nearfield
+from app.audio import callstate, nearfield
 from app.audio.dsp import level_db, resample
 from app.audio.types import StageResult
 
@@ -60,6 +60,8 @@ def _start_for(call_id: str | None) -> nearfield.Snapshot | None:
         hit = _calls.get(call_id)
         if hit is None:
             return None
+        # In use: a long call keeps its state (CALL_TTL_S counts from the last turn, not the first).
+        _calls[call_id] = (hit[0], time.time())
         _calls.move_to_end(call_id)
         return hit[0]
 
@@ -113,7 +115,8 @@ def isolate_sync(
         start = _start_for(call_id)
         out, end = nearfield.clean(x, model=model, post=post, start=start)
         if call_id and start is None and level_db(x) > MIN_PRIME_SPEECH_DB:
-            _remember(call_id, end)
+            # Held during a prefetch (app/audio/callstate.py): only the phrase the turn uses primes.
+            callstate.change(lambda: _remember(call_id, end))
         stage.status = "ran"
         stage.sample_rate_out = RATE
         stage.level_out_db = level_db(out)

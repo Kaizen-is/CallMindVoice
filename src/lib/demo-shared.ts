@@ -16,7 +16,7 @@ export function demoLang(value: unknown): DemoLang {
  * heard, the reply text, then the reply's voice one sentence at a time.
  */
 export type DemoEvent =
-  | { t: 'call'; callId: string }
+  | { t: 'call'; callId: string; voiceFilter?: boolean }
   | { t: 'heard'; text: string; speaker?: SpeakerCheck }
   | { t: 'reply'; text: string; lang: Locale; end: 'transfer' | null; ms?: Record<string, number> }
   /** The reply so far, grown by the next sentence about to be voiced. */

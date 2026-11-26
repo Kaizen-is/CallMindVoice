@@ -31,6 +31,7 @@ from pathlib import Path
 
 import numpy as np
 
+from app.audio import callstate
 from app.audio.dsp import level_db, resample, to_wav
 from app.audio.types import SpeechSegment
 from app.audio.vad import VADS, VadSettings
@@ -187,6 +188,9 @@ def _purge(now: float) -> None:
         _last.pop(cid, None)
     while len(_recent) > 64:
         _recent.popitem(last=False)
+    # Decisions of calls that never enrolled (and whose hang-up never came) go too.
+    for cid in [c for c in _last if c not in _prints][: max(0, len(_last) - MAX_CALLS)]:
+        _last.pop(cid, None)
 
 
 def forget(call_id: str) -> None:
@@ -270,8 +274,12 @@ def _decide(call_id: str, samples: np.ndarray) -> tuple[np.ndarray | None, Speak
         pieces[longest].score = 1.0
         enroll_ms = sum(lengths[i] for i in enroll)
         vector = embed(np.concatenate([_cut(samples, segs[i]) for i in sorted(enroll)]))
-        with _store_lock:
-            _prints[call_id] = Voiceprint(vector, enroll_ms, time.time())
+
+        def enrol() -> None:
+            with _store_lock:
+                _prints.setdefault(call_id, Voiceprint(vector, enroll_ms, time.time()))
+
+        callstate.change(enrol)  # held during a prefetch: only the phrase the turn uses enrols
         return None, SpeakerDecision("enrolled", sum(lengths), 0, pieces, limit)
 
     pieces = []
@@ -290,14 +298,20 @@ def _decide(call_id: str, samples: np.ndarray) -> tuple[np.ndarray | None, Speak
 
     # Pieces that clearly match refresh the voiceprint (slowly, so it cannot drift to someone else).
     sure = [i for i, sc in scores.items() if sc >= limit + REFRESH_MARGIN]
-    with _store_lock:
-        if sure:
-            fresh = embed(np.concatenate([_cut(samples, segs[i]) for i in sure]))
-            v = known.vector * (1 - REFRESH_RATE) + fresh * REFRESH_RATE
-            known.vector = v / max(1e-12, float(np.linalg.norm(v)))
-            known.speech_ms += sum(lengths[i] for i in sure)
-        known.updated = time.time()
-        _prints.move_to_end(call_id)
+    fresh = embed(np.concatenate([_cut(samples, segs[i]) for i in sure])) if sure else None
+    sure_ms = sum(lengths[i] for i in sure)
+
+    def refresh() -> None:
+        with _store_lock:
+            if fresh is not None:
+                v = known.vector * (1 - REFRESH_RATE) + fresh * REFRESH_RATE
+                known.vector = v / max(1e-12, float(np.linalg.norm(v)))
+                known.speech_ms += sure_ms
+            known.updated = time.time()
+            if call_id in _prints:
+                _prints.move_to_end(call_id)
+
+    callstate.change(refresh)
     decision = SpeakerDecision("checked", kept_ms, muted_ms, pieces, limit)
     if muted_ms and not kept_ms:
         # Nothing was the caller: true silence, so the recogniser reports nothing heard (the room
@@ -329,10 +343,17 @@ def check(call_id: str, wav: bytes) -> tuple[bytes, SpeakerDecision]:
         log.warning("[speaker] check failed, audio passed on unchanged: %s", err)
         out, decision = wav, SpeakerDecision("unavailable", threshold=threshold())
     decision.ms = (time.perf_counter() - started) * 1000
-    with _store_lock:
-        _recent[key] = (out, decision)
-        _last[call_id] = decision
-        _purge(time.time())
+    if not callstate.holding():
+        # A prefetch's answer is not cached: its changes may never be applied (callstate.py).
+        with _store_lock:
+            _recent[key] = (out, decision)
+
+    def remember() -> None:
+        with _store_lock:
+            _last[call_id] = decision
+            _purge(time.time())
+
+    callstate.change(remember)
     log.info(
         "[speaker] %s: kept %.0f ms, muted %.0f ms, scores %s (%.0f ms)",
         decision.status,

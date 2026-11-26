@@ -328,6 +328,17 @@ export function useVoiceSession({
     quietSinceRef.current = performance.now();
     if (stateRef.current === 'ai_speaking') {
       voiceLog('tts_finished');
+      // The agent finished while an interruption was being checked: whoever is talking keeps
+      // their phrase (already recording) instead of losing its start. The server's voice filter
+      // decides whose words it holds, as for any phrase.
+      if (pendingVerifyRef.current && recordingRef.current && candidateSinceRef.current) {
+        voiceLog('barge_in_carried_over', { turnId: ledgerRef.current.currentId });
+        speechStartedAtRef.current = candidateSinceRef.current;
+        lastVoiceAtRef.current = performance.now();
+        setError(null);
+        transition('user_speaking');
+        return;
+      }
       tailGuardUntilRef.current = performance.now() + TAIL_GUARD_MS;
     }
     clearCandidate();
@@ -785,6 +796,8 @@ export function useVoiceSession({
   const startSession = useCallback(async (options?: { context?: AudioContext }): Promise<boolean> => {
     if (activeRef.current || startingRef.current) return activeRef.current;
     cleanup(true);
+    // A new call may be another person, mic or distance: learn their level afresh.
+    speakerRef.current?.reset();
     startingRef.current = true;
     const generation = generationRef.current;
     voiceLog('session_started');
@@ -871,10 +884,13 @@ export function useVoiceSession({
       streamRef.current?.getAudioTracks().forEach((track) => {
         track.enabled = !muted;
       });
-      // A phrase cut off by muting was not meant to be sent.
+      // A phrase cut off by muting was not meant to be sent; nor is an interruption still being
+      // checked (its recording holds the words from before the mute).
       if (muted && stateRef.current === 'user_speaking') {
         clearCandidate();
         transition('listening');
+      } else if (muted) {
+        clearCandidate();
       }
     },
     [clearCandidate, transition],

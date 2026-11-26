@@ -310,6 +310,9 @@ export function Playground({
   const callSeqRef = useRef(0);
   const callAbortRef = useRef<AbortController | null>(null);
   const callIdRef = useRef<string | null>(null);
+  /** The server removes other people's voices from each phrase (voice isolation / speaker check):
+   *  a streaming model's words come from the raw microphone, so the phrase goes as audio instead. */
+  const [voiceFilter, setVoiceFilter] = useState<boolean | null>(null); // null: the call has not said yet
   const [callPhase, setCallPhaseState] = useState<'idle' | 'connecting' | 'live'>('idle');
   const callPhaseRef = useRef<'idle' | 'connecting' | 'live'>('idle');
   const setCallPhase = (next: 'idle' | 'connecting' | 'live') => {
@@ -340,7 +343,8 @@ export function Playground({
   /** Set below, once the live transcript exists: drops room words heard between turns. */
   const liveQuietResetRef = useRef<() => void>(() => {});
   const [speakerCheck, setSpeakerCheck] = useState<SpeakerCheck | null>(null);
-  const voiceprintReady = speakerCheck?.status === 'enrolled' || speakerCheck?.status === 'checked';
+  /** The server learned this call's caller (it forgets them at hang-up): interruptions can be checked. */
+  const [voiceprintReady, setVoiceprintReady] = useState(false);
   const verifyInterruption = async (wav: Blob): Promise<BargeInVerdict> => {
     const form = new FormData();
     form.append('audio', wav, 'interruption.wav');
@@ -396,7 +400,7 @@ export function Playground({
     url: speech.streamUrl,
     engine: sttEngine,
     language: speechLang,
-    active: LIVE_STT.has(sttEngine) && speech.stt[sttEngine] && isSessionActive && !muted,
+    active: LIVE_STT.has(sttEngine) && speech.stt[sttEngine] && isSessionActive && !muted && voiceFilter === false,
   });
   // The agent's own voice is not the caller's words; drop it between turns — when the agent
   // starts, and again when it has finished (its echo may have been streamed meanwhile).
@@ -718,9 +722,10 @@ export function Playground({
   /** The fields every call request carries: who, which language, which engines and voice. */
   const callForm = (wav: Blob, streamedText = '') => {
     const form = new FormData();
-    // Streaming Zipformer already has the words: send them, not the audio.
+    // A streaming model already has the words: send them. The audio always goes too, so a server
+    // that removes other people's voices (voice isolation, speaker check) can use it instead.
     if (streamedText) form.append('text', streamedText);
-    else form.append('audio', wav, 'speech.wav');
+    form.append('audio', wav, 'speech.wav');
     form.append('callId', callIdRef.current ?? '');
     form.append('lang', speechLang);
     form.append('sttEngine', sttEngine);
@@ -765,10 +770,12 @@ export function Playground({
         if (event.t === 'call') {
           callIdRef.current = event.callId;
           setCallId(event.callId);
+          setVoiceFilter(event.voiceFilter === true);
           rememberChat(selectedAgentId, event.callId);
         } else if (event.t === 'heard' && userMsgId) {
           heardBack = true;
           setSpeakerCheck(event.speaker ?? null);
+          if (event.speaker?.status === 'enrolled' || event.speaker?.status === 'checked') setVoiceprintReady(true);
           live.reset();
           const heard = event.text.trim();
           setMessages((m) =>
@@ -880,7 +887,7 @@ export function Playground({
   };
 
   /** Zipformer is streaming the call: the words exist as they are spoken. */
-  const streamingStt = () => LIVE_STT.has(sttEngine) && live.connected;
+  const streamingStt = () => LIVE_STT.has(sttEngine) && live.connected && voiceFilter === false;
   /** How long to wait for a streaming model's last words once the phrase ends. */
   const liveFinishMs = finishWaitMs(sttEngine);
 
@@ -960,6 +967,9 @@ export function Playground({
     clearConversation();
     rememberChat(selectedAgentId, null);
     callIdRef.current = null;
+    setVoiceFilter(null);
+    setSpeakerCheck(null);
+    setVoiceprintReady(false);
     setMuted(false);
     setMicMuted(false);
     setCallPhase('connecting');
@@ -1012,6 +1022,7 @@ export function Playground({
     }
     outRef.current?.tone('hangup');
     setCallPhase('idle');
+    setVoiceprintReady(false);
     // The transcript stays on screen; the next message or call starts a new chat.
     setCallId(null);
     rememberChat(selectedAgentId, null);
@@ -1052,6 +1063,15 @@ export function Playground({
   // Switching agent, opening a saved chat or starting over also ends a live call.
   const hangUpRef = useRef(hangUpCall);
   hangUpRef.current = hangUpCall;
+  // Leaving the page inside the app (no pagehide): end and bill the call, and silence the agent.
+  useEffect(
+    () => () => {
+      hangUpRef.current();
+      outRef.current?.close();
+      outRef.current = null;
+    },
+    [],
+  );
   const stopVoiceConversation = useCallback(() => {
     hangUpRef.current();
     ttsPlaybackRef.current += 1;
