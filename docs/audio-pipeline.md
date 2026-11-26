@@ -145,6 +145,34 @@ API: `GET /api/audio/capabilities`, `POST /api/audio/process` (multipart `file`
 = 16-bit WAV at its own rate, `options` = JSON), `GET /api/audio/clip/{token}`.
 `POST /api/speech/stt` is unchanged.
 
+### Silero in live browser calls (26 Nov)
+
+The same model now runs **in the browser** during Playground, demo and logistics calls, off
+the UI thread: an AudioWorklet taps the mic, downsamples to 16 kHz and sends 32 ms frames
+over a MessagePort straight to a Web Worker that runs Silero on onnxruntime-web
+(WebAssembly, one thread). The page only receives probabilities (`src/lib/voice/neural-vad.ts`,
+`public/voice/*`). The voice hook then decides:
+
+- **Start:** the recorder still starts on the first loud frame (no clipped onset), but a turn
+  begins only once Silero heard speech in it. A loud candidate it never confirms within 900 ms
+  (typing, a fan, music) is dropped (`not_speech`), and for 800 ms a new one needs Silero first.
+- **End:** the caller "still speaks" only while Silero hears speech, so typing or a fan in the
+  pause no longer holds the turn open.
+- **Interrupting the agent:** only time Silero calls speech counts toward the 320 ms; the echo
+  guard and the caller-level gate still apply (the agent's own echo *is* speech to Silero).
+- **Fallback:** until the model is live (it loads in the background), if it fails, or if its
+  probabilities stop arriving for 250 ms, the energy rules decide alone. `?vad=energy` in the
+  address forces the energy VAD; the debug view (`?voiceDebug=1`) shows which one decides and
+  the live probability.
+
+Measured in Chrome (48 kHz context) on `benchmarks/stt-uz/01.wav` after 2 s of typing: assets
+loaded in 0.6 s, 1.9 ms per 32 ms window on the worker, no frames dropped, typing peaked at
+p = 0.02, speech found from the speaker's real onset to within 50 ms of its end.
+
+Assets: `scripts/copy-voice-assets.mjs` (run by `predev`/`prebuild`) copies the onnxruntime-web
+runtime (14.8 MB wasm, cached by the browser after the first call) and the model into
+`public/voice/vendor/` (gitignored).
+
 ## 4. Configuration
 
 All in `.env.example`: `AUDIO_LAB`, `VOICE_ISOLATION_{PROVIDER,URL,MODEL,DEVICE,
@@ -181,7 +209,7 @@ count false barge-ins and wrong-speaker turns in the debug view.
   the Inworld model both prefer the **dominant** (loudest/closest) voice; a
   louder background speaker can still win. Browser AGC narrows level
   differences after long silences.
-- Voice isolation is not in the browser's live loop (no in-browser model): live
+- Silero runs live in the browser (above), but voice isolation does not (no in-browser model): live
   browser turns can only use it server-side after the browser VAD has decided
   the turn (`VOICE_ISOLATION_BROWSER`).
 - The phone fix is in `bridge.py` only; production uses `bridge.mjs` until the

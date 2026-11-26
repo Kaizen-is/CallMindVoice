@@ -20,6 +20,7 @@ import {
   type TurnPhase,
   type VoiceDebugEvent,
 } from '@/lib/voice/turn-gate';
+import { NeuralVad, type NeuralVadSnapshot } from '@/lib/voice/neural-vad';
 
 /**
  * This much quiet ends the caller's turn. It was 800 ms, which cut callers off when they paused
@@ -64,6 +65,21 @@ const TAIL_GUARD_MS = 450;
 const QUIET_NOTICE_MS = 1_500;
 /** The same rejection is reported to the debug view at most this often. */
 const DEBUG_REJECT_EVERY_MS = 500;
+/**
+ * Neural VAD (Silero, in a worker): a loud candidate the model has not confirmed as speech within
+ * this long is dropped (typing, a fan, music); for the cool-down after that, a new candidate needs
+ * the model to hear speech first.
+ */
+const UNCONFIRMED_MS = 900;
+const NOT_SPEECH_COOLDOWN_MS = 800;
+/** `?vad=energy` in the page address keeps the energy VAD only (comparison, troubleshooting). */
+const neuralDisabled = () => {
+  try {
+    return new URLSearchParams(window.location.search).get('vad') === 'energy';
+  } catch {
+    return false;
+  }
+};
 
 export type VoiceState =
   | 'idle'
@@ -168,6 +184,9 @@ export function useVoiceSession({
   const quietSinceRef = useRef(0);
   const lastRejectRef = useRef<Partial<Record<RejectReason, number>>>({});
   const onListeningQuietRef = useRef(onListeningQuiet);
+  /** Silero VAD for this session, once loaded (null: the energy VAD decides alone). */
+  const neuralRef = useRef<NeuralVad | null>(null);
+  const notSpeechUntilRef = useRef(0);
   const onDebugRef = useRef(onDebug);
   const isFinalizingRef = useRef(false);
   const lastLevelPaintRef = useRef(0);
@@ -447,6 +466,8 @@ export function useVoiceSession({
       analyser.getFloatFrequencyData(spectrum);
       return speechLikeness(spectrum, analyser.context.sampleRate, gateRef.current).speechLike;
     };
+    // The neural VAD, when its probabilities are fresh; otherwise the energy rules decide alone.
+    const neural = neuralRef.current?.live ? neuralRef.current : null;
 
     // What the agent is playing, held for a moment: its echo reaches the mic a little later.
     const playback = getPlaybackLevelRef.current?.() ?? 0;
@@ -483,15 +504,25 @@ export function useVoiceSession({
         // Loud enough to be speech, but far quieter than the caller's own voice: someone else.
         const primary = loudEnough && speaker.allowsStart(rms);
         if (loudEnough && !primary) debug('rejected', { reason: 'below_primary_level', level: rms });
-        if (primary) {
+        // After loud non-speech was rejected, a new candidate needs the model to hear speech first.
+        const coolingDown = !!neural && now < notSpeechUntilRef.current && !neural.speech.isSpeech;
+        if (primary && !coolingDown) {
           quietSinceRef.current = now;
           if (!candidateSinceRef.current) {
+            // The recorder starts on the first loud frame, so the word's onset is kept.
             beginCandidate(now, 'listening');
           } else {
             candidateLastVoiceAtRef.current = now;
           }
-          if (
+          // Loud is not enough: the neural VAD must have heard speech during the candidate.
+          const confirmed = !neural || neural.speech.speechSince(candidateSinceRef.current - 100);
+          if (neural && !confirmed && candidateSinceRef.current && now - candidateSinceRef.current > UNCONFIRMED_MS) {
+            clearCandidate();
+            notSpeechUntilRef.current = now + NOT_SPEECH_COOLDOWN_MS;
+            debug('rejected', { reason: 'not_speech', level: rms });
+          } else if (
             candidateSinceRef.current &&
+            confirmed &&
             now - candidateSinceRef.current >= MIN_SPEECH_MS &&
             recordingRef.current
           ) {
@@ -502,8 +533,9 @@ export function useVoiceSession({
             voiceLog('speech_started', { turnId: ledgerRef.current.currentId });
           }
         } else if (candidateSinceRef.current && now - candidateLastVoiceAtRef.current > 120) {
+          const heardSpeech = !!neural && neural.speech.speechSince(candidateSinceRef.current - 100);
           clearCandidate();
-          debug('rejected', { reason: 'too_short', level: rms });
+          debug('rejected', { reason: neural && !heardSpeech ? 'not_speech' : 'too_short', level: rms });
         } else {
           if (!inTail && !loudEnough) {
             noiseFloorRef.current = noiseFloorRef.current * 0.98 + Math.min(rms, 0.04) * 0.02;
@@ -539,16 +571,20 @@ export function useVoiceSession({
         // room) and shaped like a voice (not a click or thump): amplitude alone is not proof.
         const loudEnough = bargeInAllowedRef.current && rms >= threshold;
         const primary = loudEnough && speaker.allowsBargeIn(rms);
-        const voiceLike = primary && speechLike();
+        // Speech by the neural VAD when it runs, else by the spectrum's shape.
+        const voiceLike = primary && (neural ? neural.speech.isSpeech : speechLike());
         if (loudEnough && !primary) debug('rejected', { reason: 'below_primary_level', level: rms });
-        else if (primary && !voiceLike) debug('rejected', { reason: 'not_speech_like', level: rms });
+        else if (primary && !voiceLike) {
+          debug('rejected', { reason: neural ? 'not_speech' : 'not_speech_like', level: rms });
+        }
         if (!bargeInAllowedRef.current) {
           // The browser's own voice: no echo reference and no cancellation, so no interruptions.
-        } else if (voiceLike) {
+        } else if (primary) {
+          // Recording starts on the first loud frame (the interruption's first word is kept) ...
           if (!candidateSinceRef.current) beginCandidate(now, 'ai_speaking');
           else candidateLastVoiceAtRef.current = now;
-          // Only time the caller is actually heard counts (not gaps between loud frames).
-          voicedMsRef.current += frameMs;
+          // ... but only time that is actually speech counts toward interrupting the agent.
+          if (voiceLike) voicedMsRef.current += frameMs;
           if (candidateSinceRef.current && voicedMsRef.current >= BARGE_IN_SPEECH_MS && recordingRef.current) {
             speechStartedAtRef.current = candidateSinceRef.current;
             lastVoiceAtRef.current = now;
@@ -574,9 +610,12 @@ export function useVoiceSession({
     } else if (stateRef.current === 'user_speaking') {
       const threshold = Math.max(MIN_VOICE_RMS, noiseFloorRef.current * NOISE_MULTIPLIER);
       if (rms >= threshold) speaker.observeFrame(rms);
+      // Still speaking? With the neural VAD: the model hears speech (typing or a fan in the pause no
+      // longer holds the turn open); without it: energy above the release threshold.
+      const heard = neural ? neural.speech.isSpeech : rms >= threshold * RELEASE_RATIO;
       // Going on after a pause must sound like the caller, not a quieter voice in the room:
       // otherwise background talk in the end-of-phrase silence is glued onto their phrase.
-      if (rms >= threshold * RELEASE_RATIO && speaker.allowsContinue(rms)) {
+      if (heard && speaker.allowsContinue(rms)) {
         lastVoiceAtRef.current = now;
         if (speculationRef.current) {
           // They went on: the offered utterance is stale; the fresh recorder
@@ -584,7 +623,7 @@ export function useVoiceSession({
           speculationRef.current = null;
           voiceLog('speech_resumed', { turnId: ledgerRef.current.currentId });
         }
-      } else if (rms >= threshold * RELEASE_RATIO) {
+      } else if (heard) {
         debug('rejected', { reason: 'below_primary_level', level: rms });
       }
       const quiet = now - lastVoiceAtRef.current;
@@ -607,6 +646,8 @@ export function useVoiceSession({
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
       rafRef.current = 0;
       clearCandidate();
+      neuralRef.current?.detach();
+      neuralRef.current = null;
       sourceRef.current?.disconnect();
       sourceRef.current = null;
       analyserRef.current = null;
@@ -690,6 +731,18 @@ export function useVoiceSession({
       voiceLog('microphone_ready');
       voiceLog('listening');
       rafRef.current = requestAnimationFrame(analyse);
+      // Silero loads in the background; until it is live the energy VAD decides alone.
+      if (!neuralDisabled()) {
+        void NeuralVad.attach(context, source).then((vad) => {
+          if (!vad) return;
+          if (!activeRef.current || generation !== generationRef.current) {
+            vad.detach();
+            return;
+          }
+          neuralRef.current = vad;
+          voiceLog('neural_vad_ready');
+        });
+      }
       return true;
     } catch (cause) {
       startingRef.current = false;
@@ -753,6 +806,12 @@ export function useVoiceSession({
   const getTurnId = useCallback(() => ledgerRef.current.currentId, []);
   /** The caller's learned speech level (0 until their first turn). */
   const getSpeakerReference = useCallback(() => speakerRef.current?.reference() ?? 0, []);
+  /** Which VAD decides right now, and the latest speech probability (debug view). */
+  const getVadSnapshot = useCallback(
+    (): NeuralVadSnapshot =>
+      neuralRef.current?.snapshot() ?? { engine: 'energy', prob: 0, inferenceMs: 0, dropped: 0 },
+    [],
+  );
 
   useEffect(() => () => cleanup(false), [cleanup]);
 
@@ -771,5 +830,6 @@ export function useVoiceSession({
     getPhase,
     getTurnId,
     getSpeakerReference,
+    getVadSnapshot,
   };
 }

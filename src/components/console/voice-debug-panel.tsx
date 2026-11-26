@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Card } from '@/components/ui/primitives';
 import type { TurnPhase, VoiceDebugEvent } from '@/lib/voice/turn-gate';
+import type { NeuralVadSnapshot } from '@/lib/voice/neural-vad';
 
 /**
  * Live voice debugging for the Playground (developer view, off by default):
@@ -68,12 +69,14 @@ export function VoiceDebugPanel({
   getPhase,
   getTurnId,
   getSpeakerReference,
+  getVadSnapshot,
   level,
 }: {
   events: VoiceDebugEvent[];
   getPhase: () => TurnPhase;
   getTurnId: () => number;
   getSpeakerReference: () => number;
+  getVadSnapshot: () => NeuralVadSnapshot;
   level: number;
 }) {
   const [, tick] = useState(0);
@@ -83,6 +86,7 @@ export function VoiceDebugPanel({
   }, []);
   const phase = getPhase();
   const reference = getSpeakerReference();
+  const vad = getVadSnapshot();
   return (
     <Card>
       <div className="flex items-center justify-between gap-2">
@@ -96,6 +100,12 @@ export function VoiceDebugPanel({
         <dd className="text-right font-mono text-ink">{level.toFixed(2)}</dd>
         <dt className="text-ink-3">Caller level (learned)</dt>
         <dd className="text-right font-mono text-ink">{reference ? reference.toFixed(3) : '—'}</dd>
+        <dt className="text-ink-3">VAD</dt>
+        <dd className="text-right font-mono text-ink">
+          {vad.engine === 'silero'
+            ? `silero p=${vad.prob.toFixed(2)} · ${vad.inferenceMs.toFixed(1)} ms${vad.dropped ? ` · ${vad.dropped} dropped` : ''}`
+            : 'energy'}
+        </dd>
         <dt className="text-ink-3">Gating</dt>
         <dd className="text-right text-ink">strict (thinking ignores the mic)</dd>
         <dt className="text-ink-3">Voice isolation</dt>

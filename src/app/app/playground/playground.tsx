@@ -354,6 +354,7 @@ export function Playground({
     getPhase: getVoicePhase,
     getTurnId: getVoiceTurnId,
     getSpeakerReference,
+    getVadSnapshot,
   } = useVoiceSession({
     onUtterance: (recording, _turn, timing) => callUtteranceRef.current(recording, timing),
     onSpeculate: (recording) => callPrefetchRef.current(recording),
@@ -1561,6 +1562,7 @@ export function Playground({
               getPhase={getVoicePhase}
               getTurnId={getVoiceTurnId}
               getSpeakerReference={getSpeakerReference}
+              getVadSnapshot={getVadSnapshot}
               level={voiceLevel}
             />
           )}

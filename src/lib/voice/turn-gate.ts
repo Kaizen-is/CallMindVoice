@@ -35,6 +35,7 @@ export type RejectReason =
   | 'not_speech_like' // a click, thump or hiss: no voice-band structure
   | 'too_short' // a burst shorter than a turn may start with
   | 'stale_turn' // a result for a turn that is no longer current
+  | 'not_speech' // loud, but the neural VAD heard no speech in it (typing, a fan, music)
   | 'muted';
 
 export interface GateConfig {
@@ -239,4 +240,62 @@ export interface VoiceDebugEvent {
   reason?: RejectReason | 'silence' | 'maximum';
   level?: number;
   reference?: number;
+}
+
+/**
+ * Neural speech detection with hysteresis (Silero's own defaults): speech begins at a probability
+ * of `start` and only ends below `end`. The voice hook asks two questions: has there been speech
+ * since a moment (to confirm a candidate turn), and is the caller speaking right now.
+ */
+export class SpeechProbability {
+  latest = 0;
+  private speaking = false;
+  private lastSpeechAt = 0;
+  private lastAt = 0;
+
+  private readonly start: number;
+  private readonly end: number;
+
+  constructor(start = 0.5, end = 0.35) {
+    this.start = start;
+    this.end = end;
+  }
+
+  /** One window's probability, stamped with when that audio was heard (performance.now()). */
+  push(p: number, at: number): void {
+    this.latest = p;
+    this.lastAt = at;
+    if (this.speaking ? p >= this.end : p >= this.start) {
+      this.speaking = true;
+      this.lastSpeechAt = at;
+    } else {
+      this.speaking = false;
+    }
+  }
+
+  /** Speech is going on in the latest window. */
+  get isSpeech(): boolean {
+    return this.speaking;
+  }
+
+  /** There was speech at or after `since`. */
+  speechSince(since: number): boolean {
+    return this.lastSpeechAt >= since && this.lastSpeechAt > 0;
+  }
+
+  /** When audio was last judged speech (0 = never). */
+  get lastSpeech(): number {
+    return this.lastSpeechAt;
+  }
+
+  get updatedAt(): number {
+    return this.lastAt;
+  }
+
+  reset(): void {
+    this.latest = 0;
+    this.speaking = false;
+    this.lastSpeechAt = 0;
+    this.lastAt = 0;
+  }
 }

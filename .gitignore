@@ -10,6 +10,9 @@ __pycache__/
 *.sqlite*
 *.log
 
+# Copied by scripts/copy-voice-assets.mjs (onnxruntime-web + Silero model for the browser VAD)
+public/voice/vendor/
+
 # TypeScript incremental build cache
 *.tsbuildinfo
 
