@@ -36,6 +36,7 @@ export type RejectReason =
   | 'too_short' // a burst shorter than a turn may start with
   | 'stale_turn' // a result for a turn that is no longer current
   | 'not_speech' // loud, but the neural VAD heard no speech in it (typing, a fan, music)
+  | 'not_the_caller' // the server's speaker check: this voice is not the call's caller
   | 'muted';
 
 export interface GateConfig {
@@ -236,7 +237,7 @@ export interface VoiceDebugEvent {
   at: number;
   phase: TurnPhase;
   turnId: number;
-  kind: 'phase' | 'accepted' | 'rejected' | 'barge_in' | 'finalized';
+  kind: 'phase' | 'accepted' | 'rejected' | 'barge_in' | 'barge_in_check' | 'finalized';
   reason?: RejectReason | 'silence' | 'maximum';
   level?: number;
   reference?: number;

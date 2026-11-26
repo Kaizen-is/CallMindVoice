@@ -311,9 +311,11 @@ database; `CALLMIND_DOTENV=0`). With the API running locally, the site's
 4. Browser voice calls: how they work now and their limits: `docs/voice-architecture.md`.
    Audio pipeline and turn gating (25 Nov, `docs/audio-pipeline.md`): background speech
    while the agent thinks no longer cancels or becomes a turn — in `bridge.py` only, so
-   the phone gets it with the switch in item 1. Voice isolation (Inworld sidecar) and
-   Silero VAD are wired up but need installing; then measure with real recordings in the
-   STT page's Audio Processing Lab.
+   the phone gets it with the switch in item 1. Voice isolation (Nearfield, in the API
+   process), the speaker check and Silero VAD need `pip install -e ".[vad,zipformer]"` and
+   `VOICE_ISOLATION_BROWSER=1` / `SPEAKER_CHECK=browser` on the server; models, measurements
+   and server sizing: `docs/audio-resource-requirements.md`. Then measure with real
+   recordings in the STT page's Audio Processing Lab.
 5. Small parity gap, harmless today: the Playground, speech, live, demo and voices routes
    read the **last** value of a repeated form field or query parameter where the
    TypeScript read the first (the phone routes were fixed on 18 Nov). The pages never

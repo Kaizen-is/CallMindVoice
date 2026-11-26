@@ -2,23 +2,21 @@
 The audio preprocessing pipeline (app/audio/): stages, honest status reporting, VAD, the isolation
 provider plumbing, fallbacks, live-turn flags and the STT lab routes.
 
-The isolation "model" here is a scripted HTTP stand-in: these tests prove the plumbing (what is
-sent, what is reported, what happens on failure), not separation quality. Quality needs the real
-sidecar and real recordings (docs/audio-pipeline.md, "Measuring").
+Voice isolation uses the real Nearfield model (models/nearfield/, skipped without onnxruntime) on
+real recordings (benchmarks/stt-uz); the full measurements are in docs/audio-resource-requirements.md.
 """
 
 import asyncio
 import json
 from collections.abc import Iterator
 
-import httpx
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from app import http
-from app.audio import store
-from app.audio.dsp import from_pcm16, highpass, level_db, normalize_gain, to_wav
+from app.audio import isolation as iso
+from app.audio import nearfield, store
+from app.audio.dsp import conservative_gain, from_pcm16, highpass, level_db, peak_db, resample, to_wav, trim_edges
 from app.audio.pipeline import ProcessingOptions, prepare_for_stt, prepare_live, run_pipeline
 from app.audio.vad import EnergyVad, SileroStream, SileroVad, VadSettings, set_silero_session
 from app.auth import COOKIE, encode_session
@@ -45,17 +43,19 @@ def silence(ms: float, rate: int = RATE, noise: float = 0.002) -> np.ndarray:
 @pytest.fixture(autouse=True)
 def _reset_audio(monkeypatch) -> Iterator[None]:  # noqa: ANN001
     for key in (
-        "VOICE_ISOLATION_URL", "VOICE_ISOLATION_PROVIDER", "VOICE_ISOLATION_BROWSER", "VOICE_ISOLATION_PHONE",
-        "VOICE_ISOLATION_FALLBACK", "SERVER_VAD", "SILERO_VAD_MODEL", "AUDIO_LAB",
+        "VOICE_ISOLATION_BROWSER", "VOICE_ISOLATION_PHONE", "VOICE_ISOLATION_FALLBACK", "SERVER_VAD",
+        "SILERO_VAD_MODEL", "AUDIO_LAB", "NEARFIELD_MODEL", "NEARFIELD_QUALITY", "NEARFIELD_POST", "DEEPFILTER_BIN",
     ):  # fmt: skip
         monkeypatch.delenv(key, raising=False)
     # The real model is in the repo; tests that do not ask for it run without it.
     monkeypatch.setenv("SILERO_VAD_MODEL", "off")
     set_silero_session(None, "")
     store.clear()
+    iso.reset()
     yield
     set_silero_session(None, "")
     store.clear()
+    iso.reset()
 
 
 # ── signal basics ───────────────────────────────────────────────────
@@ -67,12 +67,6 @@ def test_highpass_removes_hum_and_keeps_the_voice_band() -> None:
     tone = np.sin(2 * np.pi * 1000 * t).astype(np.float32)
     assert level_db(highpass(hum, RATE)) < level_db(hum) - 30
     assert abs(level_db(highpass(tone, RATE)) - level_db(tone)) < 0.5
-
-
-def test_gain_is_capped_like_the_browser() -> None:
-    quiet = voice(500, amp=0.001)
-    _, gain = normalize_gain(quiet)
-    assert gain == 8.0
 
 
 # ── VAD ─────────────────────────────────────────────────────────────
@@ -137,11 +131,13 @@ def test_silero_unavailable_is_reported_not_faked() -> None:
     assert vad and vad.status == "unavailable" and result.vad is None
 
 
-# ── voice isolation plumbing and honesty ────────────────────────────
+# ── voice isolation (Nearfield, in process) ─────────────────────────
 
 
-def isolator(handler) -> None:  # noqa: ANN001
-    http.set_transport(httpx.MockTransport(handler))
+def _nearfield() -> None:
+    pytest.importorskip("onnxruntime")
+    if not nearfield.available(nearfield.DEFAULT_MODEL):
+        pytest.skip("models/nearfield missing")
 
 
 def test_isolation_off_is_reported_as_disabled() -> None:
@@ -149,54 +145,135 @@ def test_isolation_off_is_reported_as_disabled() -> None:
     assert result.stage("voice_isolation").status == "disabled"
 
 
-def test_isolation_without_a_provider_never_claims_to_have_run(monkeypatch) -> None:  # noqa: ANN001
+def test_isolation_without_the_model_never_claims_to_have_run(monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setenv("NEARFIELD_MODEL", "off")
     x = voice(500)
-    result = asyncio.run(run_pipeline(x, RATE, ProcessingOptions(voice_isolation=True, highpass=False, gain=False)))
+    result = asyncio.run(run_pipeline(x, RATE, ProcessingOptions().for_profile("isolation")))
     stage = result.stage("voice_isolation")
-    assert stage.status == "unavailable" and stage.error == "provider_not_configured"
-    assert np.allclose(result.samples, x, atol=1e-4)  # untouched (16 kHz in → no resample)
+    assert stage.status == "unavailable" and stage.error == "model_not_installed"
+    assert np.allclose(result.samples, x, atol=1e-4)  # untouched
 
 
-def test_isolation_runs_at_the_model_rate_and_reports_timing(monkeypatch) -> None:  # noqa: ANN001
-    monkeypatch.setenv("VOICE_ISOLATION_URL", "http://isolator.test")
-    seen = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        body = request.read()
-        start = body.index(b"RIFF")
-        samples, rate = decode_wav(body[start:])
-        seen["rate"], seen["path"] = rate, request.url.path
-        return httpx.Response(200, content=to_wav(samples * 0.5, rate))
-
-    isolator(handler)
-    x = voice(800, rate=48000)
-    result = asyncio.run(
-        run_pipeline(x, 48000, ProcessingOptions(voice_isolation=True, highpass=False, gain=False, vad="off"))
-    )
+def test_isolation_runs_at_16k_and_says_so() -> None:
+    _nearfield()
+    x = voice(1200, rate=48000)
+    opts = ProcessingOptions(vad="off").for_profile("isolation")
+    result = asyncio.run(run_pipeline(x, 48000, opts))
     stage = result.stage("voice_isolation")
-    assert seen == {"rate": 48000, "path": "/isolate"}
-    assert stage.status == "ran" and stage.ms > 0 and stage.provider == "inworld"
-    assert stage.level_out_db < stage.level_in_db
-    assert not stage.notes  # full-band input: nothing to warn about
-    assert result.sample_rate == 16000 and result.stage("resample").status == "ran"
-
-
-def test_low_rate_input_is_flagged_not_passed_off_as_full_band(monkeypatch) -> None:  # noqa: ANN001
-    monkeypatch.setenv("VOICE_ISOLATION_URL", "http://isolator.test")
-    isolator(lambda request: httpx.Response(200, content=to_wav(np.zeros(48000, np.float32), 48000)))
-    result = asyncio.run(run_pipeline(voice(500, rate=8000), 8000, ProcessingOptions(voice_isolation=True)))
-    notes = " ".join(result.stage("voice_isolation").notes)
-    assert "not restored" in notes and "telephone" in notes
+    assert stage.status == "ran" and stage.provider == "nearfield" and stage.ms > 0
+    assert stage.sample_rate_in == 48000 and stage.sample_rate_out == 16000  # not passed off as 48 kHz
+    assert result.listen_rate == 16000 and result.sample_rate == 16000
+    assert result.stage("resample").status == "bypassed"  # already at the STT rate
+    assert len(result.samples) == pytest.approx(len(x) / 3, abs=2)  # same length, time-aligned
 
 
 def test_a_failing_isolator_falls_back_to_the_original(monkeypatch) -> None:  # noqa: ANN001
-    monkeypatch.setenv("VOICE_ISOLATION_URL", "http://isolator.test")
-    isolator(lambda request: httpx.Response(500, text="boom"))
+    _nearfield()
+
+    def boom(*_a, **_k):  # noqa: ANN002, ANN003, ANN202
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(nearfield, "clean", boom)
     x = voice(500)
-    result = asyncio.run(run_pipeline(x, RATE, ProcessingOptions(voice_isolation=True, highpass=False, gain=False)))
+    result = asyncio.run(run_pipeline(x, RATE, ProcessingOptions().for_profile("isolation")))
     stage = result.stage("voice_isolation")
-    assert stage.status == "failed" and stage.error == "isolator_500"
+    assert stage.status == "failed" and "boom" in stage.error
     assert np.allclose(result.samples, x, atol=1e-4)
+
+
+def _room(x: np.ndarray, seed: int = 1) -> np.ndarray:
+    """A talker ~2-3 m away: direct sound plus a 0.5 s diffuse tail (direct-to-reverberant -3 dB)."""
+    rng = np.random.default_rng(seed)
+    n = int(RATE * 0.6)
+    t = np.arange(n) / RATE
+    tail = rng.standard_normal(n) * np.exp(-6.9 * t / 0.5)
+    tail[: int(0.004 * RATE)] = 0
+    tail *= 10 ** (3 / 20) / np.sqrt(np.sum(tail**2))
+    tail[0] = 1.0
+    return np.convolve(x, tail)[: len(x)].astype(np.float32)
+
+
+def _at(x: np.ndarray, rms: float) -> np.ndarray:
+    return (x / max(1e-9, float(np.sqrt(np.mean(x**2)))) * rms).astype(np.float32)
+
+
+def test_real_nearfield_turns_down_a_colleague_across_the_room() -> None:
+    _nearfield()
+    caller = _at(_person("03"), 0.06)
+    other = _at(_room(np.resize(_person("08"), len(caller))), 0.06)  # as loud as the caller
+
+    def residual_db(y: np.ndarray) -> float:
+        """What is left that is NOT the caller, relative to the caller (projection on the clean voice)."""
+        a = float(np.dot(y, caller) / np.dot(caller, caller))
+        return level_db(y - a * caller) - level_db(a * caller)
+
+    out = iso.isolate_sync(caller + other, RATE, nearfield.DEFAULT_MODEL, "none")[0]
+    assert residual_db(out) < residual_db(caller + other) - 6
+
+
+def test_a_call_remembers_its_caller_for_later_turns() -> None:
+    _nearfield()
+    caller = _at(_person("05"), 0.06)
+    colleague = _at(_room(_person("09")), 0.03)
+    first = iso.isolate_sync(caller, RATE, nearfield.DEFAULT_MODEL, "none", call_id="c1")[1]
+    assert first.status == "ran" and "first turn" in " ".join(first.notes) and iso.primed("c1")
+    fresh = iso.isolate_sync(colleague, RATE, nearfield.DEFAULT_MODEL, "none")[0]
+    later, stage = iso.isolate_sync(colleague, RATE, nearfield.DEFAULT_MODEL, "none", call_id="c1")
+    assert "continued" in " ".join(stage.notes)
+    # A new stream keeps a lone background voice (the nearest so far); the primed call turns it down.
+    assert level_db(later) < level_db(fresh) - 6
+    again = iso.isolate_sync(colleague, RATE, nearfield.DEFAULT_MODEL, "none", call_id="c1")[0]
+    assert np.array_equal(again, later)  # same clip, same answer (the prefetch and the turn agree)
+    iso.forget("c1")
+    assert not iso.primed("c1")
+
+
+# ── profiles and the quality fixes ──────────────────────────────────
+
+
+def test_the_clip_resampler_keeps_the_speech_band_and_folds_nothing_back() -> None:
+    t = np.arange(48000) / 48000
+    for hz, lo, hi in ((1000, -0.1, 0.1), (6000, -0.1, 0.1), (7300, -0.3, 0.1)):
+        tone = np.sin(2 * np.pi * hz * t).astype(np.float32)
+        y = resample(tone, 48000, 16000)
+        assert lo < level_db(y[800:-800]) - level_db(tone) < hi, hz
+    alias = resample(np.sin(2 * np.pi * 10000 * t).astype(np.float32), 48000, 16000)
+    assert level_db(alias[800:-800]) < -80  # 10 kHz must not come back as 6 kHz
+
+
+def test_gain_only_lifts_clearly_quiet_clips() -> None:
+    loud = voice(500, amp=1.0)  # peak about -5 dBFS
+    assert conservative_gain(loud)[1] == 1.0  # loud enough: never touched, never turned down
+    quiet = voice(500, amp=0.01)
+    out, gain = conservative_gain(quiet)
+    assert gain == pytest.approx(10 ** (12 / 20))  # at most +12 dB
+    assert peak_db(out) <= -3.0 + 1e-6
+
+
+def test_trim_keeps_the_pauses_inside_the_speech() -> None:
+    clip = np.concatenate([silence(1000), voice(700), silence(900), voice(700), silence(1000)])
+    segs = EnergyVad().detect(clip, RATE, VadSettings(min_silence_ms=300, pad_ms=150)).segments
+    assert len(segs) == 2
+    out = trim_edges(clip, RATE, segs)
+    assert len(out) / RATE == pytest.approx((segs[-1].end_ms - segs[0].start_ms) / 1000, abs=0.002)
+    assert len(out) / RATE > 2.2  # the 0.9 s pause is still there
+
+
+def test_original_profile_is_a_true_bypass_and_minimal_only_converts() -> None:
+    x = (voice(800, rate=48000) * 0.2).astype(np.float32)
+    orig = asyncio.run(run_pipeline(x, 48000, ProcessingOptions(vad="off").for_profile("original")))
+    assert orig.sample_rate == 48000 and np.array_equal(orig.samples, x)
+    assert not [s.name for s in orig.stages if s.status == "ran"]
+    mini = asyncio.run(run_pipeline(x, 48000, ProcessingOptions(vad="off").for_profile("minimal")))
+    assert mini.listen_rate == 48000 and np.array_equal(mini.listen, x)  # listening copy untouched
+    assert mini.sample_rate == 16000 and [s.name for s in mini.stages if s.status == "ran"] == ["resample"]
+    d = ProcessingOptions()  # defaults: no high-pass, no gain, no trim
+    assert (d.highpass, d.gain, d.trim) == (False, False, False)
+
+
+def test_enhancement_without_the_binary_is_unavailable() -> None:
+    result = asyncio.run(run_pipeline(voice(500), RATE, ProcessingOptions(vad="off").for_profile("enhance")))
+    assert result.stage("enhancement").status == "unavailable"
 
 
 # ── live turns ──────────────────────────────────────────────────────
@@ -210,7 +287,8 @@ def test_live_turns_are_untouched_by_default() -> None:
 
 def test_reject_fallback_turns_untrusted_audio_into_nothing_heard(monkeypatch) -> None:  # noqa: ANN001
     monkeypatch.setenv("VOICE_ISOLATION_PHONE", "1")
-    monkeypatch.setenv("VOICE_ISOLATION_FALLBACK", "reject")  # and no isolator configured
+    monkeypatch.setenv("VOICE_ISOLATION_FALLBACK", "reject")
+    monkeypatch.setenv("NEARFIELD_MODEL", "off")  # the model cannot run
     out = asyncio.run(prepare_live(to_wav(voice(700, rate=8000), 8000), "phone"))
     assert is_silent(out)
     # The browser route has its own flag: still untouched.
@@ -234,9 +312,7 @@ def test_sessions_run_concurrently_without_mixing() -> None:
     clips = [voice(400 + 100 * i, f0=110 + 20 * i) for i in range(6)]
 
     async def all_at_once() -> list:
-        return await asyncio.gather(
-            *(run_pipeline(c, RATE, ProcessingOptions(highpass=False, gain=False)) for c in clips)
-        )
+        return await asyncio.gather(*(run_pipeline(c, RATE, ProcessingOptions(vad="off")) for c in clips))
 
     results = asyncio.run(all_at_once())
     for clip, result in zip(clips, results, strict=True):
@@ -264,22 +340,20 @@ def test_the_lab_needs_a_login(data_dir) -> None:  # noqa: ANN001
         assert anon.post("/audio/process", files={"file": ("a.wav", b"x")}).status_code == 401
 
 
-def test_capabilities_say_what_is_really_available(api) -> None:  # noqa: ANN001
+def test_capabilities_say_what_is_really_available(api, monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setenv("NEARFIELD_MODEL", "off")
     caps = api.get("/audio/capabilities").json()
     assert caps["noiseSuppression"]["available"] is False
-    assert caps["voiceIsolation"][0] == {
-        "id": "inworld",
-        "model": "inworld/voice-isolator",
-        "nativeRates": [48000],
-        "available": False,
-        "kind": "dominant_speaker",
-    }
+    assert caps["profiles"] == ["original", "minimal", "isolation", "enhance", "combined"]
+    assert caps["voiceIsolation"]["id"] == "nearfield" and caps["voiceIsolation"]["available"] is False
+    assert caps["enhancement"]["available"] is False  # DEEPFILTER_BIN not set
     assert {v["id"]: v["available"] for v in caps["vad"]} == {"energy": True, "silero": False}
 
 
-def test_process_returns_stages_vad_and_playable_clips(api) -> None:  # noqa: ANN001
+def test_process_returns_every_version_with_honest_facts(api, monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setenv("NEARFIELD_MODEL", "off")
     clip = np.concatenate([silence(500, rate=48000), voice(900, rate=48000), silence(700, rate=48000)])
-    options = {"highpass": True, "gain": False, "voiceIsolation": True, "vad": "energy", "trim": True}
+    options = {"profile": "minimal", "highpass": True, "vad": "energy", "trim": True}
     res = api.post(
         "/audio/process", files={"file": ("rec.wav", to_wav(clip, 48000))}, data={"options": json.dumps(options)}
     )
@@ -287,16 +361,33 @@ def test_process_returns_stages_vad_and_playable_clips(api) -> None:  # noqa: AN
     body = res.json()
     stages = {s["name"]: s for s in body["stages"]}
     assert stages["highpass"]["status"] == "ran" and stages["gain"]["status"] == "disabled"
-    assert stages["voice_isolation"]["status"] == "unavailable"  # asked for, but not configured
-    assert stages["trim"]["status"] == "ran"
+    assert stages["voice_isolation"]["status"] == "disabled" and stages["trim"]["status"] == "ran"
     assert body["metrics"]["inputSampleRate"] == 48000 and body["metrics"]["outputSampleRate"] == 16000
-    assert body["metrics"]["isolationMs"] is None
     assert len(body["vad"]["segments"]) == 1
-    assert set(body["clips"]) == {"raw", "conditioned", "final"}  # no "isolated" clip: it did not run
+    assert set(body["clips"]) == {"raw", "highpass", "final"}
+    v = body["versions"]
+    assert v["original"]["status"] == "ok" and v["original"]["changed"] is False
+    assert v["original"]["listen"]["token"] == body["original"]["token"]  # the original itself, not a copy
+    assert v["original"]["stt"]["sampleRate"] == 48000  # bypass: nothing converted
+    assert v["minimal"]["listen"]["sampleRate"] == 48000 and v["minimal"]["stt"]["sampleRate"] == 16000
+    assert v["isolation"] == {"profile": "isolation", "status": "unavailable", "error": "isolation_not_installed"}
+    assert v["enhance"]["status"] == "unavailable" and v["combined"]["status"] == "unavailable"
+    for key in ("peakDb", "rmsDb", "clipped", "durationMs"):
+        assert key in v["minimal"]["listen"]
     raw = api.get(f"/audio/clip/{body['clips']['raw']['token']}")
     assert raw.status_code == 200 and raw.headers["content-type"] == "audio/wav"
     final, rate = decode_wav(api.get(f"/audio/clip/{body['clips']['final']['token']}").content)
     assert rate == 16000 and len(final) / rate == pytest.approx(body["metrics"]["outputDurationMs"] / 1000, abs=0.01)
+
+
+def test_a_profile_that_cannot_run_is_refused_not_substituted(api, monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setenv("NEARFIELD_MODEL", "off")
+    res = api.post(
+        "/audio/process",
+        files={"file": ("rec.wav", to_wav(voice(600), RATE))},
+        data={"options": json.dumps({"profile": "isolation"})},
+    )
+    assert res.status_code == 409 and res.json()["error"] == "isolation_not_installed"
 
 
 def test_clips_belong_to_their_owner(api) -> None:  # noqa: ANN001

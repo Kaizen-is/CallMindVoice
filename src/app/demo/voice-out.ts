@@ -94,8 +94,21 @@ export class VoiceOut {
     }
   }
 
+  /**
+   * Turn the voice down (or back up) without stopping it: while an interruption is being checked,
+   * the agent keeps talking quietly, so a colleague's voice does not cost the caller the reply.
+   */
+  duck(on: boolean) {
+    const g = this.out.gain;
+    const now = this.ctx.currentTime;
+    g.cancelScheduledValues(now);
+    g.setValueAtTime(g.value, now);
+    g.linearRampToValueAtTime(on ? 0.15 : 1, now + 0.06);
+  }
+
   /** Silence the voice now, dropping everything still queued. */
   stop() {
+    this.duck(false);
     for (const source of this.sources) {
       try {
         source.stop();

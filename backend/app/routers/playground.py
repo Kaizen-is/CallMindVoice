@@ -7,9 +7,12 @@ Each call/turn answers with newline-delimited JSON (see `event_stream`):
 
   call  → call, reply, audio…|voice:false, done      (or call, done: no greeting)
   turn  → heard, filler?, reply, audio…, more…, final, detail, done
+  verify → JSON {verdict: caller | other | unknown, …}: is the voice talking over the agent the
+           caller? (the speaker check, read-only; the browser holds the interruption meanwhile)
           (error {code: stt} when the recogniser fails; error {code: server} on a crash)
 """
 
+import asyncio
 import json
 import time
 from typing import Any
@@ -18,6 +21,9 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.datastructures import UploadFile
 
+from app.audio import isolation as iso
+from app.audio import speaker
+from app.audio.pipeline import prepare_for_stt
 from app.audio.speaker import last_decision as speaker_decision
 from app.auth import LoggedIn
 from app.engine.conversation import run_turn
@@ -240,6 +246,39 @@ async def turn(request: Request, session: LoggedIn) -> Response:
     return event_stream(work)
 
 
+# The first second or so of an interruption: 16 kHz mono, a few tens of KB.
+MAX_VERIFY_BYTES = 200_000
+
+
+@router.post("/verify")
+async def verify(request: Request, session: LoggedIn) -> Response:
+    """
+    Someone is talking over the agent: is it this call's caller? The browser has turned the agent
+    down and waits for this before stopping it. The clip goes through the same voice isolation as
+    a turn (when VOICE_ISOLATION_BROWSER is on, from the call's learned state, nothing stored) and
+    is scored against the caller's voiceprint without changing it. "unknown" (no voiceprint yet,
+    too little speech, speaker check off) lets the interruption through, as before.
+    """
+    try:
+        form = await request.form()
+    except Exception:  # noqa: BLE001
+        return _error("bad_request", 400)
+    audio = form.get("audio")
+    call_id = _string(form.get("callId"))
+    if not isinstance(audio, UploadFile) or not 0 < (audio.size or 0) <= MAX_VERIFY_BYTES:
+        return _error("bad_audio", 400)
+    owned = owned_playground_call(session.tenant["id"], call_id)
+    if not owned or owned["ended_at"]:
+        return _error("ended", 410)
+    if not speaker.enabled_for("browser"):
+        return JSONResponse({"verdict": "unknown", "reason": "speaker_check_off"})
+    wav = await audio.read()
+    if iso.primed(call_id):
+        wav = await prepare_for_stt(wav, "browser", call_id)
+    verdict = await asyncio.to_thread(speaker.verify, call_id, wav)
+    return JSONResponse(verdict.as_json(), headers={"Cache-Control": "no-store"})
+
+
 @router.post("/end")
 async def end(request: Request, session: LoggedIn) -> Response:
     """Hang up: end and bill the call once. The body is parsed by hand, as the unload beacon may garble it."""
@@ -251,4 +290,7 @@ async def end(request: Request, session: LoggedIn) -> Response:
         pass
     if call_id:
         close_playground_call(session.tenant["id"], call_id)
+        # What was learned about the caller's voice lives for this call only.
+        speaker.forget(call_id)
+        iso.forget(call_id)
     return Response(status_code=204)

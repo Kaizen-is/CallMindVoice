@@ -1,15 +1,16 @@
 """
 The Audio Processing Lab behind For developers ▸ STT ("Nutqni matnga").
 
-  GET  /audio/capabilities   which stages and providers this server can really run
+  GET  /audio/capabilities   which stages and models this server can really run
   POST /audio/process        multipart {file: a 16-bit WAV at its own rate, options: JSON}
-                             → JSON: per-stage results, VAD segments and scores, metrics, and
-                               short-lived clip tokens (raw / conditioned / denoised / isolated /
-                               final) for playback and download
+                             → JSON: every profile's version (original, minimal, isolation,
+                               enhance, combined) with its quality facts and clip tokens; the
+                               selected profile also has per-stage results, stage clips and VAD
   GET  /audio/clip/{token}   one of those clips as a WAV (its owner only, for CLIP_TTL_S)
 
 The page decodes MP3/M4A/OGG in the browser and uploads WAV at the file's own sample rate, so the
 server sees the full band. Clips live in memory only (app/audio/store.py). Off with AUDIO_LAB=0.
+A profile whose model is missing is reported as unavailable, never replaced by another method.
 """
 
 import json
@@ -19,10 +20,11 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.datastructures import UploadFile
 
+from app.audio import enhancement as enh
 from app.audio import isolation as iso
 from app.audio import store
-from app.audio.dsp import to_wav
-from app.audio.pipeline import MAX_LAB_SECONDS, ProcessingOptions, flag, run_pipeline
+from app.audio.dsp import audio_stats, to_wav
+from app.audio.pipeline import MAX_LAB_SECONDS, PROFILES, PipelineOutput, ProcessingOptions, flag, run_pipeline
 from app.audio.vad import VADS
 from app.auth import LoggedIn
 from app.env import env
@@ -34,6 +36,7 @@ log = logging.getLogger("callmind.audio.lab")
 router = APIRouter()
 
 MAX_UPLOAD_BYTES = 40 * 1024 * 1024
+CHANGING_STAGES = ("highpass", "gain", "noise_suppression", "voice_isolation", "enhancement")
 
 
 def _error(code: str, status: int) -> JSONResponse:
@@ -53,21 +56,13 @@ async def capabilities(session: LoggedIn) -> JSONResponse:
     return JSONResponse(
         {
             "enabled": _lab_enabled(),
+            "profiles": list(PROFILES),
             "noiseSuppression": {"provider": "cleanvoice", "available": denoise_configured()},
-            "voiceIsolation": [
-                {
-                    "id": name,
-                    "model": p.model,
-                    "nativeRates": list(p.native_rates),
-                    "available": p.available(),
-                    "kind": "dominant_speaker",
-                }
-                for name, p in iso.PROVIDERS.items()
-            ],
+            "voiceIsolation": iso.describe(),
+            "enhancement": enh.describe(),
             "vad": [{"id": name, "available": v.available()} for name, v in VADS.items()],
             "live": {
                 "browserIsolation": flag("VOICE_ISOLATION_BROWSER"),
-                "phoneIsolation": flag("VOICE_ISOLATION_PHONE"),
                 "serverVad": env("SERVER_VAD", "off"),
                 "fallback": env("VOICE_ISOLATION_FALLBACK", "original"),
             },
@@ -75,6 +70,31 @@ async def capabilities(session: LoggedIn) -> JSONResponse:
             "maxSeconds": MAX_LAB_SECONDS,
         }
     )
+
+
+def _why_unavailable(profile: str, opts: ProcessingOptions) -> str:
+    """Empty when the profile can run here, else the reason (shown instead of a substitute)."""
+    info = iso.describe()
+    if profile in ("isolation", "combined"):
+        if not info["available"]:
+            return "isolation_not_installed"
+        if opts.isolation_model not in info["models"]:
+            return "isolation_model_not_installed"
+    if profile in ("enhance", "combined") and not enh.describe()["available"]:
+        return "enhancement_not_configured"
+    return ""
+
+
+def _changed(result: PipelineOutput) -> bool:
+    """Did any stage before the STT branch change the audio?"""
+    return any(s.status == "ran" for s in result.stages if s.name in CHANGING_STAGES)
+
+
+def _stage_brief(result: PipelineOutput, name: str) -> dict | None:
+    s = result.stage(name)
+    if s is None:
+        return None
+    return {"status": s.status, "model": s.model, "ms": round(s.ms, 1), "error": s.error}
 
 
 @router.post("/audio/process")
@@ -104,31 +124,73 @@ async def process(request: Request, session: LoggedIn) -> Response:
         return _error("bad_options", 400)
 
     owner = _owner(session)
+    original_token = store.put(owner, to_wav(samples, rate))
+    versions: dict[str, dict] = {}
+    selected: PipelineOutput | None = None
     clips: dict[str, dict] = {}
 
-    def keep(stage: str, audio, sample_rate: int) -> None:  # noqa: ANN001
-        clips[stage] = {"token": store.put(owner, to_wav(audio, sample_rate)), "sampleRate": sample_rate}
+    for profile in PROFILES:
+        p_opts = opts.for_profile(profile)
+        why = _why_unavailable(profile, p_opts)
+        if why:
+            versions[profile] = {"profile": profile, "status": "unavailable", "error": why}
+            continue
+        is_selected = profile == opts.profile
+        stage_clips: dict[str, dict] = {}
 
-    result = await run_pipeline(samples, rate, opts, keep=keep, lab=True)
-    for stage in result.stages:
-        stage_clip = {"noise_suppression": "denoised", "voice_isolation": "isolated"}.get(stage.name)
-        if stage_clip and stage_clip in clips:
-            stage.clip = clips[stage_clip]["token"]
+        def keep(stage: str, audio, sample_rate: int, _clips: dict = stage_clips) -> None:  # noqa: ANN001
+            token = original_token if stage == "raw" else store.put(owner, to_wav(audio, sample_rate))
+            _clips[stage] = {"token": token, "sampleRate": sample_rate}
 
-    vad = result.vad
-    by_name = {s.name: s for s in result.stages}
-    iso_stage = by_name.get("voice_isolation")
+        result = await run_pipeline(samples, rate, p_opts, keep=keep if is_selected else None, lab=True)
+        changed = _changed(result)
+        listen_token = original_token
+        if changed and result.listen is not None:
+            listen_token = store.put(owner, to_wav(result.listen, result.listen_rate))
+        if "final" in stage_clips:
+            stt_token = stage_clips["final"]["token"]
+        elif profile == "original":
+            stt_token = original_token
+        else:
+            stt_token = store.put(owner, to_wav(result.samples, result.sample_rate))
+        gain_stage = result.stage("gain")
+        listen = result.listen if result.listen is not None else result.samples
+        versions[profile] = {
+            "profile": profile,
+            "status": "ok",
+            "changed": changed,
+            "listen": {"token": listen_token, **audio_stats(listen, result.listen_rate or result.sample_rate)},
+            "stt": {"token": stt_token, **audio_stats(result.samples, result.sample_rate)},
+            "gain": gain_stage.notes[0] if gain_stage and gain_stage.status == "ran" else None,
+            "isolation": _stage_brief(result, "voice_isolation"),
+            "enhancement": _stage_brief(result, "enhancement"),
+            "applied": [s.name for s in result.stages if s.status == "ran" and s.name != "vad"],
+            "totalMs": round(result.total_ms, 1),
+        }
+        if is_selected:
+            selected = result
+            for stage in result.stages:
+                if stage.name in stage_clips:
+                    stage.clip = stage_clips[stage.name]["token"]
+            clips = stage_clips
+
+    if selected is None:
+        return JSONResponse({"error": versions[opts.profile]["error"], "versions": versions}, status_code=409)
+
+    vad = selected.vad
     log.info(
-        "[lab] %.1f s at %d Hz: isolation=%s vad=%s total %.0f ms",
-        result.input_duration_ms / 1000,
+        "[lab] %.1f s at %d Hz: profile=%s total %.0f ms",
+        selected.input_duration_ms / 1000,
         rate,
-        iso_stage.status if iso_stage else "-",
-        vad.engine if vad else "off",
-        result.total_ms,
+        opts.profile,
+        selected.total_ms,
     )
     return JSONResponse(
         {
-            "stages": [s.as_json() for s in result.stages],
+            "profile": opts.profile,
+            "versions": versions,
+            "original": {"token": original_token, **audio_stats(samples, rate)},
+            "stages": [s.as_json() for s in selected.stages],
             "clips": clips,
             "vad": None
             if vad is None
@@ -140,24 +202,13 @@ async def process(request: Request, session: LoggedIn) -> Response:
                 "segments": [{"startMs": round(s.start_ms), "endMs": round(s.end_ms)} for s in vad.segments],
             },
             "metrics": {
-                "inputDurationMs": round(result.input_duration_ms),
-                "inputSampleRate": result.input_sample_rate,
-                "outputSampleRate": result.sample_rate,
-                "outputDurationMs": round(len(result.samples) / result.sample_rate * 1000),
-                "isolationMs": round(iso_stage.ms, 1) if iso_stage and iso_stage.status == "ran" else None,
-                "totalMs": round(result.total_ms, 1),
+                "inputDurationMs": round(selected.input_duration_ms),
+                "inputSampleRate": selected.input_sample_rate,
+                "outputSampleRate": selected.sample_rate,
+                "outputDurationMs": round(len(selected.samples) / selected.sample_rate * 1000),
+                "totalMs": round(selected.total_ms, 1),
             },
-            "options": {
-                "highpass": opts.highpass,
-                "gain": opts.gain,
-                "noiseSuppression": opts.noise_suppression,
-                "voiceIsolation": opts.voice_isolation,
-                "isolationProvider": opts.isolation_provider,
-                "vad": opts.vad,
-                "trim": opts.trim,
-                "minSpeechMs": opts.min_speech_ms,
-                "endSilenceMs": opts.end_silence_ms,
-            },
+            "options": opts.as_json(),
         },
         headers={"Cache-Control": "no-store"},
     )

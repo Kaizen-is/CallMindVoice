@@ -1,123 +1,143 @@
 """
-Voice isolation: keep the primary speaker, suppress competing voices. Pluggable providers.
+Voice isolation: keep the caller, turn down the other people talking. One provider: Nearfield v2.3
+(app/audio/nearfield.py), in this process on onnxruntime, 16 kHz, one CPU thread.
 
-Provider "inworld" — Inworld voice-isolator (Apache-2.0 code and weights, 48 kHz mono, PyTorch,
-offline 64M / realtime 58M parameters). It needs torch and downloads its weights from Hugging Face,
-so it runs as a separate sidecar (`tools/voice_isolator_sidecar.py`) instead of inside this process;
-this provider posts the clip to it. Its own model card: it keeps the LOUDER voice and is "not a
-speaker selector" — dominant-speaker isolation, not identification of the caller.
+Clips at another rate are converted to 16 kHz for the model and the result STAYS at 16 kHz: the
+model's output carries sound up to 8 kHz only, and converting it back up to 48 kHz would add no
+high band, so the stage reports 16 kHz out instead of pretending.
 
-Other candidates checked (Nov 2026), not wired up:
-  - Krisp VIVA (voice isolation incl. background voices, CPU, ~20 ms): SDK and .kef models by
-    request through the Krisp developer portal.
-  - NVIDIA Maxine AFX Speaker Focus (removes other speakers, 16/48 kHz): early access, NVIDIA GPU,
-    C++ SDK.
-A new provider implements `VoiceIsolationProcessor` (app/audio/types.py) and joins PROVIDERS.
+Live calls: the model decides "the caller is the nearest voice heard so far in the call". Browser
+turns arrive one by one as separate clips, so each call keeps the model's state from the end of its
+FIRST turn (`Snapshot`, ~130 KB) and starts every later turn from it: a colleague who talks before
+the caller in a later turn is then not mistaken for the caller. Same clip, same start, same output,
+so the prefetch and the turn agree. Memory only, per call, dropped after CALL_TTL_S.
 
-Model rates: a 48 kHz model given 16 kHz audio gets it upsampled, which restores no high band, and
-8 kHz phone audio even less; the stage says so in its notes. The STT lab sends files at their own
-rate so the model sees the full band.
+Replaced 26 Nov 2026: the Inworld voice-isolator sidecar (PyTorch, ~490 MB of weights, 6.6x slower
+than real time on a CPU), removed with its tools; see docs/audio-resource-requirements.md.
 """
 
+import asyncio
 import logging
+import threading
 import time
-from urllib.parse import urljoin
+from collections import OrderedDict
 
-import httpx
 import numpy as np
 
-from app import http
-from app.audio.dsp import level_db, resample, to_wav
+from app.audio import nearfield
+from app.audio.dsp import level_db, resample
 from app.audio.types import StageResult
-from app.env import env
-from app.speech.wav import decode_wav
 
 log = logging.getLogger("callmind.audio.isolation")
 
+RATE = nearfield.SR
+CALL_TTL_S = 30 * 60
+MAX_CALLS = 2000
+MIN_PRIME_SPEECH_DB = -50.0  # a first turn quieter than this teaches the model nothing
 
-def timeout_s(lab: bool = False) -> float:
-    """
-    How long to wait for the isolator. Live turns (VOICE_ISOLATION_TIMEOUT_MS, 1.5 s) must not keep a
-    caller waiting; the STT lab (VOICE_ISOLATION_LAB_TIMEOUT_MS, 180 s) is offline analysis. Measured
-    26 Nov: on a 16-core desktop CPU the model runs at about 7x real time, so live use needs a GPU.
-    """
-    name, default = ("VOICE_ISOLATION_LAB_TIMEOUT_MS", "180000") if lab else ("VOICE_ISOLATION_TIMEOUT_MS", "1500")
+_calls: OrderedDict[str, tuple[nearfield.Snapshot, float]] = OrderedDict()
+_calls_lock = threading.Lock()
+
+
+def describe() -> dict:
+    """What the lab's capabilities endpoint reports."""
+    models = nearfield.installed_models()
+    return {
+        "id": "nearfield",
+        "model": f"nearfield-v2.3-{nearfield.DEFAULT_MODEL}",
+        "models": models,
+        "posts": list(nearfield.POSTS),
+        "nativeRates": [RATE],
+        "available": nearfield.available(models[0]) if models else False,
+        "kind": "near_voice",
+    }
+
+
+def _start_for(call_id: str | None) -> nearfield.Snapshot | None:
+    if not call_id:
+        return None
+    with _calls_lock:
+        hit = _calls.get(call_id)
+        if hit is None:
+            return None
+        _calls.move_to_end(call_id)
+        return hit[0]
+
+
+def _remember(call_id: str, snap: nearfield.Snapshot) -> None:
+    now = time.time()
+    with _calls_lock:
+        if call_id in _calls:
+            return
+        _calls[call_id] = (snap, now)
+        for cid in [c for c, (_, at) in _calls.items() if now - at > CALL_TTL_S]:
+            _calls.pop(cid, None)
+        while len(_calls) > MAX_CALLS:
+            _calls.popitem(last=False)
+
+
+def forget(call_id: str) -> None:
+    with _calls_lock:
+        _calls.pop(call_id, None)
+
+
+def reset() -> None:
+    with _calls_lock:
+        _calls.clear()
+
+
+def primed(call_id: str) -> bool:
+    with _calls_lock:
+        return call_id in _calls
+
+
+def isolate_sync(
+    samples: np.ndarray, sample_rate: int, model: str, post: str, call_id: str | None = None
+) -> tuple[np.ndarray, StageResult]:
+    """The isolated clip at 16 kHz and the stage. Never raises: a failure returns the input unchanged."""
+    stage = StageResult(
+        "voice_isolation",
+        "unavailable",
+        provider="nearfield",
+        model=f"nearfield-v2.3-{model}",
+        sample_rate_in=sample_rate,
+        sample_rate_out=sample_rate,
+        level_in_db=level_db(samples),
+    )
+    if not nearfield.available(model):
+        stage.error = "model_not_installed"
+        return samples, stage
+    t = time.perf_counter()
     try:
-        return max(0.2, int(env(name, default)) / 1000)
-    except ValueError:
-        return int(default) / 1000
+        x = samples if sample_rate == RATE else resample(samples, sample_rate, RATE)
+        start = _start_for(call_id)
+        out, end = nearfield.clean(x, model=model, post=post, start=start)
+        if call_id and start is None and level_db(x) > MIN_PRIME_SPEECH_DB:
+            _remember(call_id, end)
+        stage.status = "ran"
+        stage.sample_rate_out = RATE
+        stage.level_out_db = level_db(out)
+        stage.notes.append(f"post: {post}")
+        if sample_rate > RATE:
+            stage.notes.append(f"{sample_rate} → 16000 Hz (the model's rate; output stays 16 kHz)")
+        elif sample_rate < RATE:
+            stage.notes.append(f"{sample_rate} Hz input: no band above {sample_rate // 2} Hz to work with")
+        if call_id:
+            stage.notes.append("call state: continued" if start is not None else "call state: first turn")
+        stage.ms = (time.perf_counter() - t) * 1000
+        secs = len(x) / RATE
+        if secs:
+            stage.notes.append(f"RTF {stage.ms / 1000 / secs:.2f}")
+        return out, stage
+    except Exception as err:  # noqa: BLE001
+        stage.status, stage.error = "failed", str(err)[:200]
+        stage.ms = (time.perf_counter() - t) * 1000
+        log.warning("[isolation] nearfield failed: %s", err)
+        return samples, stage
 
 
-class InworldSidecar:
-    """POST /isolate (multipart `file`, a WAV) → the isolated WAV, at VOICE_ISOLATION_URL."""
-
-    name = "inworld"
-    native_rates = (48000,)
-
-    @property
-    def model(self) -> str:
-        return env("VOICE_ISOLATION_MODEL", "inworld/voice-isolator")
-
-    def available(self) -> bool:
-        return bool(env("VOICE_ISOLATION_URL"))
-
-    async def process_clip(
-        self, samples: np.ndarray, sample_rate: int, *, lab: bool = False
-    ) -> tuple[np.ndarray, StageResult]:
-        stage = StageResult(
-            "voice_isolation",
-            "failed",
-            provider=self.name,
-            model=self.model,
-            sample_rate_in=sample_rate,
-            level_in_db=level_db(samples),
-        )
-        rate = self.native_rates[0]
-        if sample_rate < rate:
-            stage.notes.append(
-                f"input is {sample_rate} Hz; the model runs at {rate} Hz: upsampled, the missing band is not restored"
-            )
-        if sample_rate <= 8000:
-            stage.notes.append("telephone audio: no telephony-specific isolation model is configured")
-        started = time.perf_counter()
-        try:
-            audio = resample(samples, sample_rate, rate)
-            url = urljoin(env("VOICE_ISOLATION_URL"), "/isolate")
-            res = await http.client().post(
-                url,
-                files=[("file", ("speech.wav", to_wav(audio, rate), "audio/wav"))],
-                data={"model": self.model},
-                timeout=timeout_s(lab),
-            )
-            if not res.is_success:
-                raise RuntimeError(f"isolator_{res.status_code}")
-            if res.headers.get("x-rtf"):
-                stage.notes.append(f"model time {res.headers['x-rtf']}x real time")
-            out, out_rate = decode_wav(res.content)
-            out = resample(out, out_rate, sample_rate)
-            # Same length as the input, so the original and isolated waveforms line up.
-            if len(out) >= len(samples):
-                out = out[: len(samples)]
-            else:
-                out = np.concatenate([out, np.zeros(len(samples) - len(out), dtype=np.float32)])
-            stage.status = "ran"
-            stage.sample_rate_out = sample_rate
-            stage.level_out_db = level_db(out)
-            return out.astype(np.float32), stage
-        except Exception as err:  # noqa: BLE001
-            stage.error = str(err) or type(err).__name__
-            if isinstance(err, httpx.TimeoutException):
-                stage.error = f"timeout after {timeout_s(lab):g} s"
-            stage.sample_rate_out = sample_rate
-            log.warning("[isolation] %s failed: %s", self.name, stage.error)
-            return samples, stage
-        finally:
-            stage.ms = (time.perf_counter() - started) * 1000
-
-
-PROVIDERS = {"inworld": InworldSidecar()}
-
-
-def provider(name: str | None = None):  # noqa: ANN201
-    """The configured provider (VOICE_ISOLATION_PROVIDER, default inworld), or None if unknown."""
-    return PROVIDERS.get(name or env("VOICE_ISOLATION_PROVIDER", "inworld"))
+async def isolate(
+    samples: np.ndarray, sample_rate: int, model: str, post: str, call_id: str | None = None
+) -> tuple[np.ndarray, StageResult]:
+    """`isolate_sync` off the event loop (the model is CPU work)."""
+    return await asyncio.to_thread(isolate_sync, samples, sample_rate, model, post, call_id)

@@ -342,3 +342,62 @@ def check(call_id: str, wav: bytes) -> tuple[bytes, SpeakerDecision]:
         decision.ms,
     )
     return out, decision
+
+
+# ── interruptions: is this the caller? (read-only) ──────────────────
+
+VERIFY_MIN_SPEECH_MS = 500  # less speech than this: "unknown" (the interruption goes ahead)
+VERIFY_MARGIN = 0.10  # block only when clearly below the threshold: a short clip scores noisier
+
+
+@dataclass
+class Verdict:
+    verdict: str  # caller | other | unknown
+    score: float | None = None
+    reason: str = ""
+    speech_ms: float = 0.0
+    ms: float = 0.0
+
+    def as_json(self) -> dict:
+        return {
+            "verdict": self.verdict,
+            "score": None if self.score is None else round(self.score, 3),
+            "reason": self.reason,
+            "speechMs": round(self.speech_ms),
+            "ms": round(self.ms, 1),
+        }
+
+
+def verify(call_id: str, wav: bytes) -> Verdict:
+    """
+    The first second of someone talking over the agent: the call's caller, or someone else?
+    Read-only (nothing is enrolled or refreshed). "other" only when the score is below the
+    threshold by VERIFY_MARGIN; anything uncertain is "unknown", and the browser then lets the
+    interruption through, as before. Never raises.
+    """
+    started = time.perf_counter()
+
+    def done(v: Verdict) -> Verdict:
+        v.ms = (time.perf_counter() - started) * 1000
+        log.info("[speaker] interruption: %s score=%s (%s, %.0f ms)", v.verdict, v.score, v.reason, v.ms)
+        return v
+
+    with _store_lock:
+        known = _prints.get(call_id)
+    if known is None:
+        return done(Verdict("unknown", reason="no_voiceprint"))
+    try:
+        if _test_embedder is None and not available():
+            return done(Verdict("unknown", reason="unavailable"))
+        samples, rate = decode_wav(wav)
+        audio = samples if rate == RATE else resample(samples, rate, RATE)
+        segs = _segments(audio)
+        speech_ms = sum(s.end_ms - s.start_ms for s in segs)
+        if speech_ms < VERIFY_MIN_SPEECH_MS:
+            return done(Verdict("unknown", reason="too_short", speech_ms=speech_ms))
+        score = float(embed(np.concatenate([_cut(audio, s) for s in segs])) @ known.vector)
+        verdict = "other" if score < threshold() - VERIFY_MARGIN else "caller"
+        return done(Verdict(verdict, score, "scored", speech_ms))
+    except Exception as err:  # noqa: BLE001
+        log.warning("[speaker] interruption check failed: %s", err)
+        return done(Verdict("unknown", reason="failed"))

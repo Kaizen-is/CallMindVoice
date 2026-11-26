@@ -20,24 +20,36 @@ import { labText, type LabKey } from './lab-text';
 
 export type LabSource = { kind: 'file'; file: File } | { kind: 'rec'; wav: Blob; encoded?: Blob };
 
+const PROFILES = ['original', 'minimal', 'isolation', 'enhance', 'combined'] as const;
+type Profile = (typeof PROFILES)[number];
+const PROFILE_LETTER: Record<Profile, string> = { original: 'A', minimal: 'B', isolation: 'C', enhance: 'D', combined: 'E' };
+
 type Settings = {
+  profile: Profile;
   highpass: boolean;
   gain: boolean;
   noiseSuppression: boolean;
-  voiceIsolation: boolean;
-  isolationProvider: string;
+  isolationModel: 'best' | 'fast';
+  isolationPost: 'none' | 'level' | 'default';
   vad: 'energy' | 'silero' | 'off';
   trim: boolean;
   minSpeechMs: number;
   endSilenceMs: number;
 };
 
+/*
+ * Defaults from the 26 Nov audit: on a clean recording high-pass, gain and trimming only change
+ * the voice, so they are off; the minimal profile is the reference for a recording as it would
+ * reach STT. Nearfield "best" with no post-processing ("none"): the full clean-up softens the
+ * top end and gates the pauses (docs/audio-resource-requirements.md).
+ */
 const RECOMMENDED: Settings = {
-  highpass: true,
-  gain: true,
+  profile: 'minimal',
+  highpass: false,
+  gain: false,
   noiseSuppression: false,
-  voiceIsolation: true,
-  isolationProvider: 'inworld',
+  isolationModel: 'best',
+  isolationPost: 'none',
   // Silero ignores clicks and typing that the energy VAD takes for speech; the energy VAD is used
   // when this server has no Silero (see the effect on `caps`).
   vad: 'silero',
@@ -45,15 +57,33 @@ const RECOMMENDED: Settings = {
   minSpeechMs: 250,
   endSilenceMs: 700,
 };
-const SETTINGS_KEY = 'callmind.audioLab.settings.v1';
+const SETTINGS_KEY = 'callmind.audioLab.settings.v2';
 
 type Caps = {
   enabled: boolean;
   noiseSuppression: { available: boolean };
-  voiceIsolation: { id: string; model: string; nativeRates: number[]; available: boolean }[];
+  voiceIsolation: { id: string; model: string; models: string[]; posts: string[]; nativeRates: number[]; available: boolean };
+  enhancement: { id: string; model: string; available: boolean; attenDb: number };
   vad: { id: string; available: boolean }[];
   sttRate: number;
 };
+
+type AudioFacts = { token: string; sampleRate: number; durationMs: number; peakDb: number; rmsDb: number; clipped: number };
+type StageBrief = { status: Stage['status']; model: string; ms: number; error: string } | null;
+type Version =
+  | { profile: Profile; status: 'unavailable'; error: string }
+  | {
+      profile: Profile;
+      status: 'ok';
+      changed: boolean;
+      listen: AudioFacts;
+      stt: AudioFacts;
+      gain: string | null;
+      isolation: StageBrief;
+      enhancement: StageBrief;
+      applied: string[];
+      totalMs: number;
+    };
 
 type Stage = {
   name: string;
@@ -70,6 +100,9 @@ type Stage = {
 };
 
 type ProcessResult = {
+  profile: Profile;
+  versions: Record<Profile, Version>;
+  original: AudioFacts;
   stages: Stage[];
   clips: Record<string, { token: string; sampleRate: number }>;
   vad: null | {
@@ -84,7 +117,6 @@ type ProcessResult = {
     inputSampleRate: number;
     outputSampleRate: number;
     outputDurationMs: number;
-    isolationMs: number | null;
     totalMs: number;
   };
   options: Settings;
@@ -94,17 +126,19 @@ type Decoded = { samples: Float32Array; rate: number; fileRate: number | null; f
 type Transcribed = { text: string; clientMs: number; serverMs: number | null; error?: string };
 
 const STATUS_TONE = { ran: 'success', bypassed: 'info', disabled: 'neutral', unavailable: 'warning', failed: 'danger' } as const;
+// "unavailable" is what a stage reports when its model or service is not set up on this server.
 const STATUS_TEXT: Record<string, Record<Stage['status'], string>> = {
-  uz: { ran: 'bajarildi', bypassed: 'o‘zgartirmadi', disabled: 'o‘chiq', unavailable: 'mavjud emas', failed: 'xato' },
-  ru: { ran: 'выполнено', bypassed: 'без изменений', disabled: 'выкл.', unavailable: 'недоступно', failed: 'ошибка' },
-  en: { ran: 'ran', bypassed: 'no change', disabled: 'off', unavailable: 'unavailable', failed: 'failed' },
+  uz: { ran: 'bajarildi', bypassed: 'o‘zgartirmadi', disabled: 'o‘chiq', unavailable: 'sozlanmagan', failed: 'xato' },
+  ru: { ran: 'выполнено', bypassed: 'без изменений', disabled: 'выкл.', unavailable: 'не настроено', failed: 'ошибка' },
+  en: { ran: 'ran', bypassed: 'no change', disabled: 'off', unavailable: 'not configured', failed: 'failed' },
 };
 const STAGE_TEXT: Record<string, Record<string, string>> = {
-  uz: { highpass: 'Past chastota filtri', gain: 'Balandlik', noise_suppression: 'Shovqinni bostirish', voice_isolation: 'Ovozni ajratish', resample: 'Chastotani o‘zgartirish', vad: 'VAD', trim: 'Kesish' },
-  ru: { highpass: 'Фильтр НЧ', gain: 'Громкость', noise_suppression: 'Шумоподавление', voice_isolation: 'Выделение голоса', resample: 'Смена частоты', vad: 'VAD', trim: 'Обрезка' },
-  en: { highpass: 'High-pass', gain: 'Gain', noise_suppression: 'Noise suppression', voice_isolation: 'Voice isolation', resample: 'Resample', vad: 'VAD', trim: 'Trim' },
+  uz: { highpass: 'Past chastota filtri', gain: 'Kuchaytirish', noise_suppression: 'Shovqinni bostirish (CleanVoice)', voice_isolation: 'Ovozni ajratish', enhancement: 'Shovqinni tozalash', resample: 'STT uchun 16 kHz', vad: 'VAD', trim: 'Kesish' },
+  ru: { highpass: 'Фильтр НЧ', gain: 'Усиление', noise_suppression: 'Шумоподавление (CleanVoice)', voice_isolation: 'Выделение голоса', enhancement: 'Шумоочистка', resample: '16 кГц для STT', vad: 'VAD', trim: 'Обрезка' },
+  en: { highpass: 'High-pass', gain: 'Gain', noise_suppression: 'Noise suppression (CleanVoice)', voice_isolation: 'Voice isolation', enhancement: 'Speech enhancement', resample: '16 kHz for STT', vad: 'VAD', trim: 'Trim' },
 };
-const CLIP_ORDER = ['raw', 'conditioned', 'denoised', 'isolated', 'final'] as const;
+const CLIP_ORDER = ['raw', 'highpass', 'gain', 'noise_suppression', 'voice_isolation', 'enhancement', 'final'] as const;
+const fmtDb = (db: number) => (db <= -119 ? '−∞' : `${db.toFixed(1)} dBFS`);
 
 /* ── audio helpers ───────────────────────────────────────────────── */
 
@@ -148,19 +182,6 @@ async function decodeAt(blob: Blob): Promise<{ samples: Float32Array; rate: numb
     for (let i = 0; i < ch.length; i++) mono[i] += ch[i] / decoded.numberOfChannels;
   }
   return { samples: mono, rate: decoded.sampleRate, fileRate };
-}
-
-/** Plain band-limited resampling (no filter, no gain): the "original" as STT would take it. */
-async function resampleTo(samples: Float32Array, from: number, to: number): Promise<Float32Array> {
-  if (from === to) return samples;
-  const off = new OfflineAudioContext(1, Math.max(1, Math.ceil((samples.length * to) / from)), to);
-  const buffer = off.createBuffer(1, samples.length, from);
-  buffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0);
-  const src = off.createBufferSource();
-  src.buffer = buffer;
-  src.connect(off.destination);
-  src.start();
-  return (await off.startRendering()).getChannelData(0);
 }
 
 const fmtMs = (ms: number) => (ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`);
@@ -349,6 +370,60 @@ function usePlayer(url: string | null) {
   return { playing, position, toggle, seek };
 }
 
+/**
+ * One player for the A–E versions: switching version keeps the playhead where it was (the
+ * versions are time-aligned and the same length), so a voice can be compared word for word.
+ */
+function useVersionPlayer() {
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const urls = useRef(new Map<string, string>());
+  const [current, setCurrent] = useState<string | null>(null);
+  const [playing, setPlaying] = useState(false);
+  useEffect(
+    () => () => {
+      audioRef.current?.pause();
+      for (const u of urls.current.values()) URL.revokeObjectURL(u);
+      urls.current.clear();
+    },
+    [],
+  );
+  const stop = () => {
+    audioRef.current?.pause();
+    setPlaying(false);
+  };
+  const play = async (key: string, token: string) => {
+    const prev = audioRef.current;
+    if (current === key && prev) {
+      if (prev.paused) void prev.play();
+      else prev.pause();
+      return;
+    }
+    const at = prev ? prev.currentTime : 0;
+    prev?.pause();
+    let url = urls.current.get(token);
+    if (!url) {
+      url = URL.createObjectURL(await (await fetch(`/api/audio/clip/${token}`)).blob());
+      urls.current.set(token, url);
+    }
+    const a = new Audio(url);
+    a.addEventListener('play', () => setPlaying(true));
+    a.addEventListener('pause', () => setPlaying(false));
+    a.addEventListener('ended', () => setPlaying(false));
+    a.addEventListener('loadedmetadata', () => {
+      if (at < a.duration) a.currentTime = at;
+    });
+    audioRef.current = a;
+    setCurrent(key);
+    void a.play();
+  };
+  const reset = () => {
+    stop();
+    audioRef.current = null;
+    setCurrent(null);
+  };
+  return { current, playing, play, reset };
+}
+
 /* ── the lab ─────────────────────────────────────────────────────── */
 
 export function AudioLab({
@@ -449,29 +524,48 @@ export function AudioLab({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stageUrl]);
 
-  const isolationProviders = caps?.voiceIsolation ?? [];
-  const isolationAvailable = isolationProviders.some((p) => p.id === settings.isolationProvider && p.available);
+  const versionPlayer = useVersionPlayer();
+  const isolation = caps?.voiceIsolation;
+  const isolationModels = isolation?.models ?? [];
+  const isolationAvailable = !!isolation?.available;
+  const enhancementAvailable = !!caps?.enhancement?.available;
   const sileroAvailable = caps?.vad.some((v) => v.id === 'silero' && v.available) ?? false;
   const nsAvailable = caps?.noiseSuppression.available ?? false;
-  // A remembered or recommended Silero choice on a server without it: the energy VAD instead.
+  const profileWhy = (p: Profile): string => {
+    if (!caps) return '';
+    if ((p === 'isolation' || p === 'combined') && !isolationAvailable) return tx('why_isolation_not_installed');
+    if ((p === 'enhance' || p === 'combined') && !enhancementAvailable) return tx('why_enhancement_not_configured');
+    return '';
+  };
+  // A remembered or recommended choice this server cannot run: fall back to one it can (shown).
   useEffect(() => {
-    if (caps && !sileroAvailable && settings.vad === 'silero') setSettings((s) => ({ ...s, vad: 'energy' }));
-  }, [caps, sileroAvailable, settings.vad]);
+    if (!caps) return;
+    if (!sileroAvailable && settings.vad === 'silero') setSettings((s) => ({ ...s, vad: 'energy' }));
+    if (isolationModels.length && !isolationModels.includes(settings.isolationModel)) {
+      setSettings((s) => ({ ...s, isolationModel: isolationModels[0] as Settings['isolationModel'] }));
+    }
+  }, [caps, sileroAvailable, settings.vad, settings.isolationModel, isolationModels]);
 
   const run = useCallback(async () => {
     if (!original || busy) return;
     setBusy(true);
     setError('');
     setComparison(null);
+    versionPlayer.reset();
     try {
       const form = new FormData();
       form.append('file', encodeWav(original.samples, original.rate), 'original.wav');
       form.append('options', JSON.stringify(settings));
       const res = await fetch('/api/audio/process', { method: 'POST', body: form });
-      if (!res.ok) throw new Error(`HTTP ${res.status} ${(await res.text().catch(() => '')).slice(0, 120)}`);
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        const why = body.error ? tx(`why_${body.error}` as LabKey) : '';
+        throw new Error(why && !why.startsWith('why_') ? why : `HTTP ${res.status} ${body.error ?? ''}`);
+      }
       const body = (await res.json()) as ProcessResult;
-      const final = body.clips.final;
-      const blob = await (await fetch(`/api/audio/clip/${final.token}`)).blob();
+      const v = body.versions[body.profile];
+      if (v.status !== 'ok') throw new Error(v.error);
+      const blob = await (await fetch(`/api/audio/clip/${v.listen.token}`)).blob();
       const { samples, rate } = await decodeAt(blob);
       setResult(body);
       setProcessed({ samples, rate, url: URL.createObjectURL(blob), blob });
@@ -480,6 +574,7 @@ export function AudioLab({
     } finally {
       setBusy(false);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [original, busy, settings]);
 
   const playStage = async (name: string, token: string) => {
@@ -504,24 +599,32 @@ export function AudioLab({
     }
   };
 
-  /** Explicit only: two STT requests with the same engine (one per version). */
+  /**
+   * Explicit only: two STT requests with the same engine. "Before" is the true bypass (the
+   * original at its own rate); "after" is the selected version's STT copy (with the original
+   * selected: the minimal one, so the two differ).
+   */
   const compare = async () => {
-    if (!original || !processed || comparing) return;
+    if (!result || comparing) return;
+    const versionKey: Profile = result.profile === 'original' ? 'minimal' : result.profile;
+    const after = result.versions[versionKey];
+    if (after.status !== 'ok') return;
     setComparing(true);
     try {
-      const plain = encodeWav(await resampleTo(original.samples, original.rate, 16000), 16000);
-      const before = await transcribe(plain);
-      const after = await transcribe(processed.blob);
-      setComparison({ original: before, processed: after, engine: modelName });
+      const clip = async (token: string) => (await fetch(`/api/audio/clip/${token}`)).blob();
+      const before = await transcribe(await clip(result.original.token));
+      const processedText = await transcribe(await clip(after.stt.token));
+      setComparison({ original: before, processed: processedText, engine: `${modelName} · ${tx(`p_${versionKey}`)}` });
     } finally {
       setComparing(false);
     }
   };
 
-  const nothingApplied = useMemo(
-    () => !!result && !result.stages.some((s) => s.status === 'ran' && !['resample', 'vad'].includes(s.name)),
-    [result],
-  );
+  const nothingApplied = useMemo(() => {
+    if (!result || result.profile === 'original') return false;
+    const v = result.versions[result.profile];
+    return v.status === 'ok' && !v.changed;
+  }, [result]);
   const iso = result?.stages.find((s) => s.name === 'voice_isolation');
   const trimmed = result?.stages.find((s) => s.name === 'trim')?.status === 'ran';
   const z = Number(zoom);
@@ -563,6 +666,44 @@ export function AudioLab({
       </div>
 
       <div className="space-y-4 p-5">
+        {/* profile */}
+        <div className="space-y-2">
+          <div className="text-[12px] font-semibold tracking-wide text-ink-3 uppercase">{tx('profile')}</div>
+          <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label={tx('profile')}>
+            {PROFILES.map((p) => {
+              const why = profileWhy(p);
+              const active = settings.profile === p;
+              return (
+                <button
+                  key={p}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  aria-label={tx(`p_${p}`)}
+                  disabled={!!why}
+                  title={why || tx(`pn_${p}`)}
+                  onClick={() => update({ profile: p })}
+                  className={cn(
+                    'rounded-[10px] px-3 py-1.5 text-[12.5px] font-medium transition-colors hairline',
+                    active ? 'bg-brand text-white' : 'bg-surface-2 text-ink hover:bg-surface-3',
+                    why && 'cursor-not-allowed opacity-45',
+                  )}
+                >
+                  <span className="mr-1 font-mono text-[11px] opacity-70">{PROFILE_LETTER[p]}</span>
+                  {tx(`p_${p}`)}
+                </button>
+              );
+            })}
+          </div>
+          <p className="text-[12px] leading-snug text-ink-3">
+            {tx(`pn_${settings.profile}`)}
+            {profileWhy(settings.profile) && <span className="text-warning"> · {profileWhy(settings.profile)}</span>}
+          </p>
+          {(settings.profile === 'isolation' || settings.profile === 'combined') && isolationAvailable && (
+            <p className="text-[11.5px] leading-snug text-ink-3">{tx('isolationNote')}</p>
+          )}
+        </div>
+
         {/* settings */}
         <div className="rounded-[12px] hairline">
           <button
@@ -575,23 +716,38 @@ export function AudioLab({
           </button>
           {open && (
             <div className="space-y-3 px-4 pb-4">
-              <Toggle
-                k="voiceIsolation"
-                label={tx('voiceIsolation')}
-                disabled={!isolationAvailable}
-                note={isolationAvailable ? tx('dominantNote') : `${settings.isolationProvider}: ${tx('notConfigured')}`}
-              />
               <div className="grid gap-3 sm:grid-cols-2">
                 <label className="text-[12px] text-ink-3">
-                  {tx('provider')}
-                  <Select value={settings.isolationProvider} onChange={(e) => update({ isolationProvider: e.target.value })}>
-                    {isolationProviders.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.id} · {p.model} · {p.nativeRates.join('/')} Hz{p.available ? '' : ` (${tx('notConfigured')})`}
+                  {tx('isolationModel')}
+                  <Select
+                    value={settings.isolationModel}
+                    disabled={!isolationAvailable}
+                    onChange={(e) => update({ isolationModel: e.target.value as Settings['isolationModel'] })}
+                  >
+                    {(['best', 'fast'] as const).map((m) => (
+                      <option key={m} value={m} disabled={!isolationModels.includes(m)}>
+                        {m === 'best' ? 'best · 80 ms' : 'fast · 48 ms'}
+                        {isolationModels.includes(m) ? '' : ` (${tx('notConfigured')})`}
                       </option>
                     ))}
                   </Select>
                 </label>
+                <label className="text-[12px] text-ink-3">
+                  {tx('isolationPost')}
+                  <Select
+                    value={settings.isolationPost}
+                    disabled={!isolationAvailable}
+                    onChange={(e) => update({ isolationPost: e.target.value as Settings['isolationPost'] })}
+                  >
+                    {(['none', 'level', 'default'] as const).map((p) => (
+                      <option key={p} value={p}>
+                        {tx(`post_${p}`)}
+                      </option>
+                    ))}
+                  </Select>
+                </label>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
                 <label className="text-[12px] text-ink-3">
                   {tx('vad')}
                   <Select value={settings.vad} onChange={(e) => update({ vad: e.target.value as Settings['vad'] })}>
@@ -631,7 +787,7 @@ export function AudioLab({
               </div>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[12px] text-ink-3">
-                  {tx('effectiveRate')}: <b className="text-ink">{caps?.sttRate ?? 16000} Hz</b>
+                  {tx('effectiveRate')}: <b className="text-ink">{tx('effectiveRateValue')}</b>
                 </span>
                 <Button size="xs" variant="ghost" icon={<IconRefresh size={13} />} onClick={() => update(RECOMMENDED)}>
                   {tx('reset')}
@@ -661,7 +817,7 @@ export function AudioLab({
 
         {/* original vs processed */}
         <div className="grid gap-4 xl:grid-cols-2">
-          <div className="space-y-2">
+          <div className="min-w-0 space-y-2">
             <PanelHead
               title={tx('original')}
               playing={origPlayer.playing}
@@ -708,7 +864,7 @@ export function AudioLab({
             )}
           </div>
 
-          <div className="space-y-2">
+          <div className="min-w-0 space-y-2">
             <PanelHead
               title={tx('processed')}
               playing={procPlayer.playing}
@@ -742,11 +898,8 @@ export function AudioLab({
                 <Facts
                   items={[
                     [tx('duration'), `${fmtTime(procPlayer.position)} / ${fmtTime(processed.samples.length / processed.rate)}`],
-                    [tx('sampleRate'), `${result.metrics.outputSampleRate} Hz`],
-                    [
-                      tx('status'),
-                      iso ? `${STAGE_TEXT[loc].voice_isolation}: ${STATUS_TEXT[loc][iso.status]}` : '—',
-                    ],
+                    [tx('sampleRate'), `${processed.rate} Hz`],
+                    [tx('status'), `${PROFILE_LETTER[result.profile]} · ${tx(`p_${result.profile}`)}`],
                   ]}
                 />
                 {nothingApplied && <p className="text-[12px] font-medium text-warning">{tx('nothingApplied')}</p>}
@@ -766,6 +919,83 @@ export function AudioLab({
 
         {result && (
           <>
+            {/* A–E: every version, its real audio and its facts */}
+            <div>
+              <h4 className="mb-1 text-[12px] font-semibold tracking-wide text-ink-3 uppercase">{tx('versions')}</h4>
+              <p className="mb-2 text-[11.5px] text-ink-3">{tx('versionsNote')}</p>
+              <div className="overflow-x-auto rounded-[12px] hairline">
+                <table className="w-full min-w-[760px] text-left text-[12px]">
+                  <thead className="text-ink-3">
+                    <tr className="hairline-b">
+                      {[tx('version'), tx('sampleRate'), tx('duration'), tx('peak'), tx('rms'), tx('clipping'), tx('gainApplied'), tx('latency'), tx('model'), tx('isoRan'), tx('enhRan')].map((h) => (
+                        <th key={h} className="px-3 py-2 font-medium">{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[rgb(var(--line)/var(--line-alpha))]">
+                    {PROFILES.map((p) => {
+                      const v = result.versions[p];
+                      const label = (
+                        <span className="font-medium text-ink">
+                          <span className="mr-1 font-mono text-ink-3">{PROFILE_LETTER[p]}</span>
+                          {tx(`p_${p}`)}
+                        </span>
+                      );
+                      if (!v || v.status !== 'ok') {
+                        const why = v ? tx(`why_${v.error}` as LabKey) : '';
+                        return (
+                          <tr key={p} className="text-ink-3">
+                            <td className="px-3 py-2">{label}</td>
+                            <td className="px-3 py-2" colSpan={10}>
+                              <Badge tone="warning">{STATUS_TEXT[loc].unavailable}</Badge>{' '}
+                              {why.startsWith('why_') ? v?.error : why}
+                            </td>
+                          </tr>
+                        );
+                      }
+                      const isPlaying = versionPlayer.current === p && versionPlayer.playing;
+                      const model = [v.isolation?.status === 'ran' && v.isolation.model, v.enhancement?.status === 'ran' && v.enhancement.model]
+                        .filter(Boolean)
+                        .join(' + ');
+                      const ran = (b: StageBrief) =>
+                        b === null ? '—' : b.status === 'ran' ? tx('yes') : `${tx('no')} (${STATUS_TEXT[loc][b.status]})`;
+                      return (
+                        <tr key={p} className={cn(result.profile === p && 'bg-brand-soft/40')}>
+                          <td className="px-3 py-2">
+                            <button
+                              type="button"
+                              onClick={() => void versionPlayer.play(p, v.listen.token)}
+                              className="inline-flex items-center gap-1.5"
+                              aria-label={isPlaying ? tx('pause') : tx('play')}
+                            >
+                              <span className="flex h-6 w-6 items-center justify-center rounded-full bg-brand text-white">
+                                {isPlaying ? <IconPause size={11} /> : <IconPlay size={11} />}
+                              </span>
+                              {label}
+                            </button>
+                          </td>
+                          <td className="px-3 py-2 font-mono">
+                            {v.listen.sampleRate / 1000} kHz{v.stt.sampleRate !== v.listen.sampleRate ? ` → STT ${v.stt.sampleRate / 1000}` : ''}
+                          </td>
+                          <td className="px-3 py-2 font-mono">{fmtMs(v.stt.durationMs)}</td>
+                          <td className="px-3 py-2 font-mono">{fmtDb(v.listen.peakDb)}</td>
+                          <td className="px-3 py-2 font-mono">{fmtDb(v.listen.rmsDb)}</td>
+                          <td className={cn('px-3 py-2', v.listen.clipped ? 'text-danger' : '')}>
+                            {v.listen.clipped ? v.listen.clipped : tx('clipNone')}
+                          </td>
+                          <td className="px-3 py-2 font-mono">{v.gain ?? '—'}</td>
+                          <td className="px-3 py-2 font-mono">{fmtMs(v.totalMs)}</td>
+                          <td className="px-3 py-2">{model || '—'}</td>
+                          <td className="px-3 py-2">{ran(v.isolation)}</td>
+                          <td className="px-3 py-2">{ran(v.enhancement)}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
             {/* stages */}
             <div>
               <h4 className="mb-2 text-[12px] font-semibold tracking-wide text-ink-3 uppercase">{tx('stages')}</h4>
@@ -801,7 +1031,7 @@ export function AudioLab({
                     icon={stageUrl?.name === c && stagePlayer.playing ? <IconPause size={12} /> : <IconPlay size={12} />}
                     onClick={() => (stageUrl?.name === c ? stagePlayer.toggle() : void playStage(c, result.clips[c].token))}
                   >
-                    {tx(c as LabKey)} · {result.clips[c].sampleRate / 1000} kHz
+                    {tx(`clip_${c}`)} · {result.clips[c].sampleRate / 1000} kHz
                   </Button>
                 ))}
               </div>
@@ -817,7 +1047,7 @@ export function AudioLab({
                   [tx('outputDuration'), fmtMs(result.metrics.outputDurationMs)],
                   [tx('inputRate'), `${result.metrics.inputSampleRate} Hz`],
                   [tx('outputRate'), `${result.metrics.outputSampleRate} Hz`],
-                  [tx('isolationMs'), result.metrics.isolationMs === null ? '—' : fmtMs(result.metrics.isolationMs)],
+                  [tx('peak'), `${fmtDb(result.original.peakDb)} → ${fmtDb(result.versions[result.profile].status === 'ok' ? (result.versions[result.profile] as Extract<Version, { status: 'ok' }>).stt.peakDb : -120)}`],
                   [tx('totalMs'), fmtMs(result.metrics.totalMs)],
                 ]}
               />

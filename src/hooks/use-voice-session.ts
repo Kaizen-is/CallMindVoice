@@ -70,6 +70,16 @@ const DEBUG_REJECT_EVERY_MS = 500;
  * this long is dropped (typing, a fan, music); for the cool-down after that, a new candidate needs
  * the model to hear speech first.
  */
+/**
+ * Server-checked interruptions (`verifyBargeIn`): the agent is turned down at once, and stopped
+ * only when the first VERIFY_AFTER_MS of the interruption is the caller's voice. Waiting longer
+ * than VERIFY_TIMEOUT_MS for the answer lets the interruption through (as before the check).
+ * A voice judged not the caller cannot start another interruption for NOT_CALLER_COOLDOWN_MS.
+ */
+const VERIFY_AFTER_MS = 800;
+const VERIFY_TIMEOUT_MS = 1_500;
+const NOT_CALLER_COOLDOWN_MS = 2_000;
+export type BargeInVerdict = 'caller' | 'other' | 'unknown';
 const UNCONFIRMED_MS = 900;
 const NOT_SPEECH_COOLDOWN_MS = 800;
 /** `?vad=energy` in the page address keeps the energy VAD only (comparison, troubleshooting). */
@@ -109,6 +119,13 @@ interface UseVoiceSessionOptions {
    */
   onSpeculate?: (recording: RecordingResult, turnId: number) => void;
   onBargeIn?: () => void;
+  /**
+   * Is this interruption (its first ~0.8 s, as the STT WAV) the call's caller? With it, an
+   * interruption first calls `onBargeInPending(true)` (turn the agent down), and `onBargeIn` only
+   * follows for "caller" or "unknown"; "other" calls `onBargeInPending(false)` and the agent goes on.
+   */
+  verifyBargeIn?: (wav: Blob) => Promise<BargeInVerdict>;
+  onBargeInPending?: (pending: boolean) => void;
   onError?: (message: string, code: VoiceErrorCode) => void;
   /**
    * The RMS (0–1) of what the agent is playing right now (VoiceOut.rms()). With it, the agent's
@@ -138,6 +155,8 @@ export function useVoiceSession({
   onUtterance,
   onSpeculate,
   onBargeIn,
+  verifyBargeIn,
+  onBargeInPending,
   onError,
   onLevel,
   getPlaybackLevel,
@@ -210,6 +229,17 @@ export function useVoiceSession({
   const bargeInAllowedRef = useRef(true);
   const tailGuardUntilRef = useRef(0);
   const lastAiThresholdRef = useRef(0);
+  const verifyBargeInRef = useRef(verifyBargeIn);
+  const onBargeInPendingRef = useRef(onBargeInPending);
+  /** The interruption being checked by the server (the agent is turned down meanwhile). */
+  const pendingVerifyRef = useRef<{ id: number } | null>(null);
+  const verifySeqRef = useRef(0);
+  const notCallerUntilRef = useRef(0);
+
+  useEffect(() => {
+    verifyBargeInRef.current = verifyBargeIn;
+    onBargeInPendingRef.current = onBargeInPending;
+  }, [verifyBargeIn, onBargeInPending]);
 
   useEffect(() => {
     onUtteranceRef.current = onUtterance;
@@ -252,17 +282,26 @@ export function useVoiceSession({
     [currentPhase],
   );
 
+  /** Drop a pending interruption check (its answer, when it comes, is ignored) and undo the duck. */
+  const dropPendingVerify = useCallback(() => {
+    if (!pendingVerifyRef.current) return;
+    pendingVerifyRef.current = null;
+    onBargeInPendingRef.current?.(false);
+  }, []);
+
   const transition = useCallback(
     (next: VoiceState) => {
       const changed = stateRef.current !== next;
+      if (next !== 'ai_speaking') dropPendingVerify();
       stateRef.current = next;
       setVoiceState(next);
       if (changed) debug('phase');
     },
-    [debug],
+    [debug, dropPendingVerify],
   );
 
   const clearCandidate = useCallback(() => {
+    dropPendingVerify();
     candidateSinceRef.current = 0;
     candidateLastVoiceAtRef.current = 0;
     voicedMsRef.current = 0;
@@ -448,6 +487,60 @@ export function useVoiceSession({
     [failAndResume],
   );
 
+  /** The caller talked over the agent: their phrase is now being captured, the agent stops. */
+  const commitBargeIn = useCallback(
+    (rms: number) => {
+      speechStartedAtRef.current = candidateSinceRef.current;
+      lastVoiceAtRef.current = performance.now();
+      transition('user_speaking');
+      debug('barge_in', { level: rms });
+      onBargeInRef.current?.();
+    },
+    [debug, transition],
+  );
+
+  /**
+   * Someone talks over the agent: turn it down, wait until VERIFY_AFTER_MS of the interruption is
+   * recorded, and ask the server whose voice it is. Only a confident "other" keeps the agent going.
+   */
+  const startBargeInCheck = useCallback(
+    (rms: number) => {
+      const id = ++verifySeqRef.current;
+      const since = candidateSinceRef.current;
+      pendingVerifyRef.current = { id };
+      onBargeInPendingRef.current?.(true);
+      debug('barge_in_check', { level: rms });
+      const current = () => pendingVerifyRef.current?.id === id && stateRef.current === 'ai_speaking';
+      setTimeout(
+        async () => {
+          if (!current()) return;
+          const wav = await recordingRef.current?.peek().catch(() => null);
+          let verdict: BargeInVerdict = 'unknown';
+          const ask = verifyBargeInRef.current;
+          if (wav && ask && current()) {
+            verdict = await Promise.race([
+              ask(wav).catch((): BargeInVerdict => 'unknown'),
+              new Promise<BargeInVerdict>((resolve) => setTimeout(() => resolve('unknown'), VERIFY_TIMEOUT_MS)),
+            ]);
+          }
+          if (!current()) return;
+          pendingVerifyRef.current = null;
+          voiceLog('barge_in_verdict', { verdict, turnId: ledgerRef.current.currentId });
+          if (verdict === 'other') {
+            notCallerUntilRef.current = performance.now() + NOT_CALLER_COOLDOWN_MS;
+            debug('rejected', { reason: 'not_the_caller', level: rms });
+            onBargeInPendingRef.current?.(false);
+            clearCandidate();
+            return;
+          }
+          commitBargeIn(rms);
+        },
+        Math.max(0, VERIFY_AFTER_MS - (performance.now() - since)),
+      );
+    },
+    [clearCandidate, commitBargeIn, debug],
+  );
+
   const analyse = useCallback(() => {
     const analyser = analyserRef.current;
     if (!activeRef.current || !analyser) return;
@@ -579,25 +672,32 @@ export function useVoiceSession({
         }
         if (!bargeInAllowedRef.current) {
           // The browser's own voice: no echo reference and no cancellation, so no interruptions.
+        } else if (now < notCallerUntilRef.current && !candidateSinceRef.current) {
+          // A voice the server just judged not the caller: no new interruption for a moment.
+          if (primary) debug('rejected', { reason: 'not_the_caller', level: rms });
         } else if (primary) {
           // Recording starts on the first loud frame (the interruption's first word is kept) ...
           if (!candidateSinceRef.current) beginCandidate(now, 'ai_speaking');
           else candidateLastVoiceAtRef.current = now;
           // ... but only time that is actually speech counts toward interrupting the agent.
           if (voiceLike) voicedMsRef.current += frameMs;
-          if (candidateSinceRef.current && voicedMsRef.current >= BARGE_IN_SPEECH_MS && recordingRef.current) {
-            speechStartedAtRef.current = candidateSinceRef.current;
-            lastVoiceAtRef.current = now;
-            transition('user_speaking');
-            debug('barge_in', { level: rms });
+          if (
+            candidateSinceRef.current &&
+            voicedMsRef.current >= BARGE_IN_SPEECH_MS &&
+            recordingRef.current &&
+            !pendingVerifyRef.current
+          ) {
             voiceLog('barge_in', {
               turnId: ledgerRef.current.currentId,
               rms: Number(rms.toFixed(4)),
               threshold: Number(threshold.toFixed(4)),
               echo: Number(predictedEcho.toFixed(4)),
             });
-            onBargeInRef.current?.();
+            if (verifyBargeInRef.current) startBargeInCheck(rms);
+            else commitBargeIn(rms);
           }
+        } else if (pendingVerifyRef.current) {
+          // Being checked: a short word ("stop") followed by quiet is still an interruption.
         } else if (candidateSinceRef.current && now - candidateLastVoiceAtRef.current > 120) {
           clearCandidate();
         } else if (!candidateSinceRef.current) {
@@ -633,7 +733,7 @@ export function useVoiceSession({
     }
 
     rafRef.current = requestAnimationFrame(analyse);
-  }, [beginCandidate, clearCandidate, debug, finalizeUtterance, speculate, speaker, transition]);
+  }, [beginCandidate, clearCandidate, commitBargeIn, debug, finalizeUtterance, speculate, speaker, startBargeInCheck, transition]);
 
   const cleanup = useCallback(
     (updateReactState: boolean) => {

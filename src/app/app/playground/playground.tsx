@@ -15,7 +15,7 @@ import type { Locale, UiLocale } from '@/lib/types';
 import { cn, fmtLatency } from '@/lib/utils';
 import { voiceInputAvailable } from '@/lib/catalog';
 import { micSupported, type RecordingResult } from '@/lib/audio';
-import { useVoiceSession, type UtteranceTiming, type VoiceState } from '@/hooks/use-voice-session';
+import { useVoiceSession, type BargeInVerdict, type UtteranceTiming, type VoiceState } from '@/hooks/use-voice-session';
 import { useLiveTranscript } from '@/hooks/use-live-transcript';
 import { useWordReveal } from '@/hooks/use-word-reveal';
 import { playTtsStream } from '@/lib/tts-stream';
@@ -340,6 +340,16 @@ export function Playground({
   /** Set below, once the live transcript exists: drops room words heard between turns. */
   const liveQuietResetRef = useRef<() => void>(() => {});
   const [speakerCheck, setSpeakerCheck] = useState<SpeakerCheck | null>(null);
+  const voiceprintReady = speakerCheck?.status === 'enrolled' || speakerCheck?.status === 'checked';
+  const verifyInterruption = async (wav: Blob): Promise<BargeInVerdict> => {
+    const form = new FormData();
+    form.append('audio', wav, 'interruption.wav');
+    form.append('callId', callIdRef.current ?? '');
+    const res = await fetch(callApi('/playground/verify'), { method: 'POST', body: form });
+    if (!res.ok) return 'unknown';
+    const body = (await res.json().catch(() => ({}))) as { verdict?: BargeInVerdict };
+    return body.verdict === 'other' || body.verdict === 'caller' ? body.verdict : 'unknown';
+  };
 
   const {
     voiceState,
@@ -366,6 +376,10 @@ export function Playground({
       bargedInRef.current = true;
       silenceAgent();
     },
+    // Once the server knows the caller's voice (speaker check), an interruption is checked
+    // against it before the agent stops: a colleague talking over the agent only turns it down.
+    verifyBargeIn: voiceprintReady ? verifyInterruption : undefined,
+    onBargeInPending: (pending) => outRef.current?.duck(pending),
     onError: (message) => toast.error(t('play.toast.micTitle', 'Microphone problem'), message),
     // The agent's own voice in the mic is not the caller talking (echo guard).
     getPlaybackLevel: () => outRef.current?.rms() ?? 0,

@@ -183,3 +183,37 @@ def test_live_turns_use_it_only_when_switched_on(monkeypatch) -> None:  # noqa: 
     assert speaker.last_decision("c").status == "enrolled"
     asyncio.run(prepare_live(wav(tone(200, 2000)), "phone", "p"))
     assert speaker.last_decision("p") is None  # the phone path is not part of this
+
+
+# ── interruptions (read-only verdicts) ──────────────────────────────
+
+
+def test_an_interruption_by_the_caller_goes_through_and_a_colleague_is_held() -> None:
+    real_model()
+    caller = voice("03")
+    speaker.check("v1", wav(pause(300), caller[: len(caller) // 2], pause(300)))
+    rest = caller[len(caller) // 2 :]
+    mine = speaker.verify("v1", wav(rest[:RATE]))
+    theirs = speaker.verify("v1", wav(voice("08")[RATE : RATE * 2]))
+    assert mine.verdict == "caller", mine.as_json()
+    assert theirs.verdict == "other", theirs.as_json()
+    assert mine.score > theirs.score
+
+
+def test_verify_never_changes_the_voiceprint() -> None:
+    speaker.set_embedder(fake_embed)
+    speaker.check("v2", wav(pause(300), tone(200, 2000), pause(300)))
+    before = speaker._prints["v2"].vector.copy()
+    for _ in range(3):
+        speaker.verify("v2", wav(tone(200, 900)))
+        speaker.verify("v2", wav(tone(700, 900)))
+    assert np.array_equal(speaker._prints["v2"].vector, before)
+
+
+def test_verify_says_unknown_when_it_cannot_tell() -> None:
+    speaker.set_embedder(fake_embed)
+    assert speaker.verify("nobody", wav(tone(200, 900))).reason == "no_voiceprint"
+    speaker.check("v3", wav(pause(300), tone(200, 2000), pause(300)))
+    short = speaker.verify("v3", wav(pause(200), tone(700, 300), pause(200)))
+    assert short.verdict == "unknown" and short.reason == "too_short"
+    assert speaker.verify("v3", wav(tone(700, 900))).verdict == "other"

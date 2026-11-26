@@ -25,5 +25,3 @@ backend/.venv/
 # Golden generators: compiled TypeScript
 backend/tools/golden/out/
 
-# Voice isolation sidecar: its own venv and the Inworld source (docs/audio-technologies.md)
-.voice-isolator/

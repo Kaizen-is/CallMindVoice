@@ -1,4 +1,16 @@
-"""Plain signal helpers for whole clips: conversion, high-pass, gain, levels, resampling, trimming."""
+"""
+Plain signal helpers for whole clips: conversion, high-pass, gain, levels, resampling, trimming.
+
+Quality rules (26 Nov audit of "the processed voice sounds like a cheap microphone"):
+  - `resample` is for whole clips: an FFT band-limit, flat to 0.94 of the new Nyquist frequency and
+    with nothing folded back. The streaming polyphase filter in app/speech/resample.py (24 taps per
+    phase, for live TTS) is NOT used for clips: from 48 to 16 kHz it was -2.3 dB at 6 kHz, -4.8 dB
+    at 7 kHz, and let 9-10 kHz fold back at -14 to -22 dB, which is what dulled the lab's output.
+  - `conservative_gain` raises only clearly quiet clips, at most 12 dB, to -3 dBFS peak, and never
+    turns anything down: louder is not cleaner, and gain lifts noise as much as speech.
+  - `trim_edges` cuts only silence before the first and after the last speech; pauses inside the
+    speech stay as they were.
+"""
 
 import math
 import struct
@@ -71,10 +83,91 @@ def normalize_gain(samples: np.ndarray, max_gain: float = 8.0, peak_target: floa
 
 
 def resample(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
-    """Band-limited resampling (the backend's polyphase filter). Down only loses band; up adds none."""
+    """
+    Whole-clip resampling in the frequency domain: everything below 0.94 of the lower Nyquist
+    frequency passes unchanged, a raised-cosine edge up to Nyquist, nothing above (no aliasing).
+    Down only loses band; up adds none (16 kHz audio played at 48 kHz still stops at 8 kHz).
+    """
+    if src_rate == dst_rate or not len(samples):
+        return samples.astype(np.float32)
+    x = samples.astype(np.float64)
+    pad = int(0.05 * src_rate)  # silence on both ends so the circular transform does not wrap the edges
+    x = np.concatenate([np.zeros(pad), x, np.zeros(pad)])
+    n_in = len(x)
+    n_out = int(round(n_in * dst_rate / src_rate))
+    spec = np.fft.rfft(x)
+    nyq = min(src_rate, dst_rate) / 2
+    freqs = np.fft.rfftfreq(n_in, 1 / src_rate)
+    edge = np.clip((freqs - 0.94 * nyq) / (0.06 * nyq), 0, 1)
+    spec *= 0.5 + 0.5 * np.cos(np.pi * edge)
+    bins = n_out // 2 + 1
+    out_spec = np.zeros(bins, dtype=complex)
+    k = min(bins, len(spec))
+    out_spec[:k] = spec[:k]
+    y = np.fft.irfft(out_spec, n_out) * (n_out / n_in)
+    a = int(round(pad * dst_rate / src_rate))
+    want = int(round(len(samples) * dst_rate / src_rate))
+    return y[a : a + want].astype(np.float32)
+
+
+def stream_resample(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+    """The streaming polyphase filter (app/speech/resample.py), for code that must match it sample for sample."""
     if src_rate == dst_rate:
         return samples
     return from_pcm16(resample_pcm16(to_pcm16(samples), src_rate, dst_rate))
+
+
+def peak_db(samples: np.ndarray) -> float:
+    """Sample peak in dBFS (-120 for silence)."""
+    peak = float(np.max(np.abs(samples))) if len(samples) else 0.0
+    return 20 * math.log10(peak) if peak > 1e-6 else -120.0
+
+
+def clipped_samples(samples: np.ndarray, at: float = 0.999) -> int:
+    """How many samples sit at full scale: a sign of clipping before or in processing."""
+    return int(np.count_nonzero(np.abs(samples) >= at)) if len(samples) else 0
+
+
+def dc_offset(samples: np.ndarray) -> float:
+    return float(np.mean(samples)) if len(samples) else 0.0
+
+
+def audio_stats(samples: np.ndarray, sample_rate: int) -> dict:
+    """The quality facts the lab shows for every version."""
+    return {
+        "sampleRate": sample_rate,
+        "durationMs": round(len(samples) / sample_rate * 1000) if sample_rate else 0,
+        "peakDb": round(peak_db(samples), 1),
+        "rmsDb": round(level_db(samples), 1),
+        "clipped": clipped_samples(samples),
+        "dcOffset": round(dc_offset(samples), 5),
+    }
+
+
+def conservative_gain(
+    samples: np.ndarray, max_gain_db: float = 12.0, peak_target_db: float = -3.0, only_below_db: float = -12.0
+) -> tuple[np.ndarray, float]:
+    """
+    Raise a clearly quiet clip (peak under `only_below_db`) so its peak reaches `peak_target_db`, by at
+    most `max_gain_db`. Never lowers. Returns the samples and the linear gain used (1.0 = unchanged).
+    """
+    p = peak_db(samples)
+    if p <= -120 or p >= only_below_db:
+        return samples.astype(np.float32), 1.0
+    gain = 10 ** (min(max_gain_db, peak_target_db - p) / 20)
+    return (samples * gain).astype(np.float32), gain
+
+
+def trim_edges(samples: np.ndarray, sample_rate: int, segments: list[SpeechSegment]) -> np.ndarray:
+    """
+    Only the silence before the first speech segment and after the last one is cut (the segments
+    already carry their padding). Pauses between words and sentences are kept as they are.
+    """
+    if not segments:
+        return np.zeros(0, dtype=np.float32)
+    a = max(0, int(segments[0].start_ms * sample_rate / 1000))
+    b = min(len(samples), int(math.ceil(segments[-1].end_ms * sample_rate / 1000)))
+    return samples[a:b].astype(np.float32) if b > a else np.zeros(0, dtype=np.float32)
 
 
 def keep_segments(

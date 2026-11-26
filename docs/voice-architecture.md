@@ -3,6 +3,7 @@
 How a caller's voice travels through a browser call (Playground, bank demo, logistics demo) as
 of 26 Nov 2026, what was added on 25–26 Nov, and the limits that still apply.
 Measurements and history: `docs/audio-pipeline.md`. One-page tool list: `docs/audio-technologies.md`.
+Models, benchmarks and server sizing: `docs/audio-resource-requirements.md`.
 The phone line is out of scope for now (section 6).
 
 ## 1. The two problems and what answers each
@@ -10,7 +11,8 @@ The phone line is out of scope for now (section 6).
 | Problem | Answered by | Where |
 |---|---|---|
 | **B. Background speech becomes a turn** (while the agent thinks, in pauses, as fake interruptions) | Turn gating + Silero speech detection in the browser | `src/hooks/use-voice-session.ts`, `src/lib/voice/` |
-| **A. A colleague's words get transcribed with the caller's** | Speaker check on the server, before STT | `backend/app/audio/speaker.py` |
+| **A. A colleague's words get transcribed with the caller's** | Nearfield voice isolation, then the speaker check, on the server before STT | `backend/app/audio/{nearfield,isolation,speaker}.py` |
+| A colleague's voice stops the agent | The server checks an interruption against the caller's voice first | `/api/playground/verify`, `use-voice-session.ts` |
 | Seeing what really reaches STT | Audio Processing Lab on "Nutqni matnga" | `src/app/app/dev/stt/`, `/api/audio/*` |
 
 ## 2. The flow of one turn
@@ -26,11 +28,12 @@ flowchart TD
   ctx --> rec["MediaRecorder (one per phrase)"]
   hook -- "phrase finished (turn id)" --> rec
   rec --> wav["audio.ts: decode, 75 Hz high-pass,<br/>16 kHz, gain ≤ 8x, trim → WAV"]
-  wav -- "POST /api/playground/turn" --> prep["prepare_live()<br/>optional isolation / server VAD (off)"]
+  wav -- "POST /api/playground/turn" --> prep["prepare_live()<br/>Nearfield isolation (VOICE_ISOLATION_BROWSER)"]
   prep --> spk["Speaker check<br/>mute other voices (SPEAKER_CHECK=browser)"]
   spk --> stt["transcribe(): CleanVoice if set, then the STT engine"]
   stt --> llm["Turn engine (LLM, knowledge)"] --> tts["TTS stream → browser plays it"]
   tts -- "agent speaking: interruptions watched" --> hook
+  hook -- "interruption: agent turned down, POST /api/playground/verify" --> spk
 ```
 
 ### 2.1 In the browser
@@ -51,7 +54,7 @@ flowchart TD
    | Continue | The caller "still speaks" only while Silero hears speech and the level matches the caller, so typing or a quieter colleague in the pause can't hold the turn open or be glued on. |
    | End | 1.1 s without caller speech. After 0.35 s the phrase is already sent ahead ("prefetch") so STT starts early. |
    | While thinking | The mic is ignored: no recording, no new turn. |
-   | Interrupt the agent | 320 ms of Silero speech that is louder than the agent's predicted echo and at least half the caller's level. The browser's own fallback voice can't be interrupted (no echo reference). |
+   | Interrupt the agent | 320 ms of Silero speech that is louder than the agent's predicted echo and at least half the caller's level. Once the server knows the caller's voice, the agent is first turned down and the first 0.8 s is checked (`/api/playground/verify`): only a confident "not the caller" lets the agent go on (Playground). The browser's own fallback voice can't be interrupted (no echo reference). |
    | After the agent | A 450 ms guard so the agent's last syllable and the room don't open a turn. |
 
    Each phrase gets a **turn id**; it is submitted once (`TurnLedger`), and results of older turns
@@ -62,9 +65,12 @@ flowchart TD
 
 ### 2.2 On the server
 
-4. **`prepare_live(audio, "browser", call_id)`** (`backend/app/audio/pipeline.py`): with the default
-   flags it passes the audio through unchanged; `VOICE_ISOLATION_BROWSER` and `SERVER_VAD` can add
-   voice isolation and server-side trimming (both off; isolation needs a GPU, section 5).
+4. **`prepare_live(audio, "browser", call_id)`** (`backend/app/audio/pipeline.py`): with
+   `VOICE_ISOLATION_BROWSER=1` the phrase goes through **Nearfield** (16 kHz, in the API process,
+   ~0.15 s per second of speech on one CPU thread). The call keeps the model's state from the end
+   of its first turn and starts later turns from it, so the model knows the caller is the near
+   voice; a colleague across the room is turned down, and one talking alone is silenced. With the
+   flag off the audio passes unchanged. `SERVER_VAD` can add trimming of the edges (off).
 5. **Speaker check** (`backend/app/audio/speaker.py`, when `SPEAKER_CHECK=browser`):
    - The phrase is split into speech pieces (server Silero, else the energy VAD).
    - **First turn of the call:** the longest piece defines the caller; pieces that agree are
@@ -96,7 +102,9 @@ Clips live in server memory for 15 minutes, owner only.
 | Silero VAD on the server | onnxruntime, for the lab, server VAD and the speaker check | `backend/app/audio/vad.py`, `models/silero-vad/` |
 | Speaker check | Per-call voiceprint from the first turn, other voices muted before STT | `backend/app/audio/speaker.py`, `models/speaker/` |
 | Preprocessing pipeline | Stages with honest status, flags for live use | `backend/app/audio/{pipeline,dsp,types,isolation,store}.py` |
-| Voice isolation (Inworld) | Sidecar service, lab only on a CPU | `backend/tools/voice_isolator_sidecar.py`, `.voice-isolator/` (local) |
+| Voice isolation (Nearfield, 26 Nov) | In process, CPU, call state from the first turn; replaced the Inworld sidecar (removed) | `backend/app/audio/{nearfield,isolation}.py`, `models/nearfield/` |
+| Interruption check (26 Nov) | Agent turned down, interruption checked against the caller's voice | `speaker.verify`, `/api/playground/verify`, `use-voice-session.ts`, `voice-out.ts` |
+| Lab profiles (26 Nov) | Original / Minimal STT / Isolation / Enhancement / Combined, native-rate listening copies | `backend/app/routers/audio_lab.py`, `audio-lab.tsx` |
 | Audio Processing Lab | Waveforms, stages, metrics, before/after STT | `src/app/app/dev/stt/audio-lab.tsx`, `backend/app/routers/audio_lab.py` |
 | Live debug view | `?voiceDebug=1` on the Playground | `src/components/console/voice-debug-panel.tsx` |
 | Tests | Browser: 23 (`npm test`); backend: bridge turns, pipeline, speaker check, real Silero and real voices | `tests/web/`, `backend/tests/test_{audio_pipeline,speaker_check,bridge_turns}.py` |
@@ -110,7 +118,9 @@ Clips live in server memory for 15 minutes, owner only.
 | `SPEAKER_MODEL` | repo model | Another TitaNet-style ONNX file, or `off` |
 | `SILERO_VAD_MODEL` | repo model | Server Silero; `off` disables it |
 | `SERVER_VAD` | `off` | `energy` / `silero`: also trim live turns on the server |
-| `VOICE_ISOLATION_*` | off | Isolation sidecar URL, per-route switches, fallback, timeouts |
+| `VOICE_ISOLATION_BROWSER` | `0` | `1`: Nearfield on live browser turns |
+| `NEARFIELD_POST` / `NEARFIELD_MODEL` | `none` / repo model | Post-processing (`none`, `level`, `default`); another weights file or `off` |
+| `DEEPFILTER_BIN` | unset | The DeepFilterNet3 executable for the lab's enhancement profiles |
 | `AUDIO_LAB` | `1` | `0` hides the lab |
 | URL `?vad=energy` | — | This page uses the energy VAD only |
 | URL `?voiceDebug=1` / `0` | off | Show / hide the Playground debug view |
@@ -120,8 +130,9 @@ Clips live in server memory for 15 minutes, owner only.
 **Who is speaking**
 - Nothing *proves* who the caller is. The speaker check trusts the **first turn**: if a colleague
   speaks first and longest, their voice is learned instead. That first turn itself is not filtered.
-- Two people speaking **at the same instant** fall into one piece, which is kept or muted whole.
-  Real separation of overlapping voices needs voice isolation, which needs a GPU.
+- Two people speaking **at the same instant** fall into one piece for the speaker check. Nearfield
+  turns down the further one under the caller (about 16 dB, not gone) but cannot separate two
+  voices at the **same distance** (two people at one phone).
 - Pieces shorter than 0.8 s ("ha", "yo'q") can't be scored alone and follow their neighbour.
 - The threshold was calibrated on 10 benchmark speakers, each on their **own microphone**. Two
   people at one mic in one room will score closer; tune `SPEAKER_CHECK_THRESHOLD` with real office
@@ -130,17 +141,20 @@ Clips live in server memory for 15 minutes, owner only.
   stored or reused, and must never decide anything about identity or access.
 
 **Interruptions**
-- Interrupting the agent is decided in the browser (Silero + loudness + echo guard), not by the
-  speaker check. A loud colleague can still stop the agent; their phrase is then muted on the
-  server, so the agent stops for nothing and hears nothing.
+- An interruption is checked against the caller's voice only once a voiceprint exists (from the
+  second turn on) and only in the Playground. Anything uncertain stops the agent as before; a
+  colleague is held back in about 3 of 4 cases (0.8 s clips, 10 speakers). The agent now stops
+  0.8–1.5 s after the interruption starts (turned down meanwhile) instead of 0.3 s.
 - Silero hears the agent's own echo as speech too; the echo guard (loudness against what is being
   played) is what keeps the agent from interrupting itself.
 
 **Voice isolation**
-- On a CPU it runs about **6.6x slower than real time** (37 s for a 5.6 s phrase), so it stays off
-  for live calls. Live use needs an NVIDIA GPU.
-- It keeps the **loudest** voice: a louder colleague wins, and a colleague speaking alone is kept.
-  It helped clearly when the caller was louder (word errors 68% → 32%).
+- Nearfield keeps the **nearest** voice. A voice that speaks before the caller in the first turn is
+  let through until the caller starts. It made a steady fan-noise scene worse (27% → 39% word
+  errors), so production should switch it on only after trying it with real office recordings.
+- It runs when the phrase is finished, adding ~0.15 s per second of speech (the prefetch hides
+  part of it). Streaming it while the caller speaks needs a streaming transport (not built).
+- DeepFilterNet3 (noise reduction) did not help Uzbek STT and is lab only.
 
 **Speech detection**
 - Silero detects speech, not *whose* speech.
@@ -150,15 +164,18 @@ Clips live in server memory for 15 minutes, owner only.
 **Cost and speed**
 - Browser Silero: 1.9 ms per 32 ms frame, in a worker. Speaker check: about 11 ms per second of
   speech plus segmentation; the exact time per phrase is in the debug view.
+- Nearfield + speaker check for 1 / 2 / 3 calls finishing a 6 s phrase at the same moment: 0.9 /
+  1.0 / 1.1 s median on an i5-14400, 208 MB with the models loaded, 478 MB peak; no GPU
+  (`docs/audio-resource-requirements.md` §7; `backend/tools/audio_bench.py` measures a server).
 - The BRB TTS/STT proxy allows 20 requests per minute per endpoint (`docs/brb-speech-api.md`):
   about one live call at a time with BRB engines.
 
 **Deployment**
-- The production server needs `onnxruntime` (server Silero, `pip install -e ".[vad]"`) and
-  `sherpa-onnx` (speaker check, already the `zipformer` extra), and `SPEAKER_CHECK=browser` in its
-  `.env`. None of this is installed or verified on the server yet.
+- The production server needs `onnxruntime` (Silero and Nearfield, `pip install -e ".[vad]"`) and
+  `sherpa-onnx` (speaker check, already the `zipformer` extra), and `SPEAKER_CHECK=browser` /
+  `VOICE_ISOLATION_BROWSER=1` in its `.env`. None of this is installed or verified on the server yet.
 - The models are in the repository: Silero 2.2 MB (MIT), TitaNet small 40 MB (NeMo Toolkit licence,
-  Apache-2.0).
+  Apache-2.0), Nearfield v2.3 best 2.4 MB (Apache-2.0).
 - `npm run dev` / `npm run build` copy the browser runtime and model into `public/voice/vendor/`.
 
 **Not measured yet**

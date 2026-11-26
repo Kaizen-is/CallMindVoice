@@ -1,32 +1,44 @@
 """
 The preprocessing pipeline over one clip, and its use in front of live STT.
 
-    decode → high-pass → gain → noise suppression → voice isolation → resample 16 kHz → VAD → trim
+Profiles (the Audio Processing Lab offers all five; live turns use "isolation" when switched on):
 
-Every stage appends a StageResult with its real status and timing. The STT lab runs it with the
-options the page sends; live turns run `prepare_for_stt` with the env flags (default: nothing
-changes). Isolation runs at the input's own rate, before resampling, so a 48 kHz model gets the
-full band when the input has it.
+    original   nothing at all: the decoded recording at its own rate (true bypass)
+    minimal    only what STT needs: mono, 16 kHz with a clean band-limit (+ the optional toggles)
+    isolation  Nearfield voice isolation (16 kHz model): keeps the voice near the microphone
+    enhance    DeepFilterNet3 noise reduction (48 kHz), when DEEPFILTER_BIN is set (lab only)
+    combined   isolation, then enhancement
+
+    decode → [high-pass] → [gain] → [CleanVoice] → [isolation 16 kHz] → [enhancement 48 kHz]
+           → STT branch: 16 kHz → VAD → [trim edges]
+
+High-pass, gain and trimming are OFF unless asked for: on a clean recording each of them only
+changes the voice (26 Nov audit, docs/audio-pipeline.md). The audio is kept at its own rate until a
+model needs another one; the only conversion every STT-bound version gets is the final 16 kHz
+(the engines here take 16 kHz and some decimate without a filter). Every stage appends a
+StageResult with its real status and timing; `keep(name, samples, rate)` receives each stage's
+output (the lab stores them for listening).
 
 Live flags (all off by default):
-  VOICE_ISOLATION_BROWSER=1   isolate browser turns (Playground, demos) before STT
-  VOICE_ISOLATION_PHONE=1     isolate phone turns (the bridge's utterances) before STT
-  VOICE_ISOLATION_FALLBACK    original (default): isolation failed → STT gets the original audio;
-                              reject: the turn counts as "nothing heard" — for flows where audio of
-                              uncertain origin must not become trusted input
-  SERVER_VAD                  off (default) | energy | silero: also trim live turns to speech
+  VOICE_ISOLATION_BROWSER=1   Nearfield on browser turns (Playground, demos) before STT
+  VOICE_ISOLATION_PHONE=1     the same for phone turns (not in scope; kept for the bridge)
+  VOICE_ISOLATION_FALLBACK    original (default): isolation could not run → STT gets the original;
+                              reject: the turn counts as "nothing heard"
+  SERVER_VAD                  off (default) | energy | silero: also cut the silence before and
+                              after the speech of live turns
 """
 
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
+from app.audio import enhancement as enh
 from app.audio import isolation as iso
-from app.audio import speaker
-from app.audio.dsp import highpass, keep_segments, level_db, normalize_gain, resample, to_wav
+from app.audio import nearfield, speaker
+from app.audio.dsp import conservative_gain, highpass, level_db, resample, to_wav, trim_edges
 from app.audio.types import AudioProcessingResult, StageResult, VadResult
 from app.audio.vad import VADS, VadSettings
 from app.env import env
@@ -37,6 +49,7 @@ log = logging.getLogger("callmind.audio")
 
 STT_RATE = 16000
 MAX_LAB_SECONDS = 120
+PROFILES = ("original", "minimal", "isolation", "enhance", "combined")
 
 
 def flag(name: str) -> bool:
@@ -45,13 +58,17 @@ def flag(name: str) -> bool:
 
 @dataclass
 class ProcessingOptions:
-    highpass: bool = True
-    gain: bool = True
-    noise_suppression: bool = False
+    profile: str = "minimal"
+    highpass: bool = False
+    highpass_hz: float = 75.0
+    gain: bool = False
+    noise_suppression: bool = False  # the CleanVoice service (noise only)
     voice_isolation: bool = False
-    isolation_provider: str = "inworld"
-    vad: str = "energy"  # energy | silero | off
-    trim: bool = False  # cut the final audio down to the detected speech
+    isolation_model: str = nearfield.DEFAULT_MODEL
+    isolation_post: str = nearfield.DEFAULT_POST
+    enhancement: bool = False
+    vad: str = "silero"  # energy | silero | off
+    trim: bool = False  # cut the silence before the first and after the last speech (never inside)
     min_speech_ms: float = 250.0
     end_silence_ms: float = 700.0
     pad_ms: float = 250.0
@@ -65,25 +82,60 @@ class ProcessingOptions:
             v = d.get(key)
             return min(hi, max(lo, float(v))) if isinstance(v, int | float) and not isinstance(v, bool) else default
 
+        if d.get("profile") in PROFILES:
+            o.profile = d["profile"]
         for key in ("highpass", "gain", "trim"):
             if isinstance(d.get(key), bool):
                 setattr(o, key, d[key])
         if isinstance(d.get("noiseSuppression"), bool):
             o.noise_suppression = d["noiseSuppression"]
-        if isinstance(d.get("voiceIsolation"), bool):
-            o.voice_isolation = d["voiceIsolation"]
-        if d.get("isolationProvider") in iso.PROVIDERS:
-            o.isolation_provider = d["isolationProvider"]
+        if d.get("isolationModel") in nearfield.LOOKAHEAD:
+            o.isolation_model = d["isolationModel"]
+        if d.get("isolationPost") in nearfield.POSTS:
+            o.isolation_post = d["isolationPost"]
         if d.get("vad") in ("energy", "silero", "off"):
             o.vad = d["vad"]
+        o.highpass_hz = num("highpassHz", 20, 200, o.highpass_hz)
         o.min_speech_ms = num("minSpeechMs", 50, 2000, o.min_speech_ms)
         o.end_silence_ms = num("endSilenceMs", 100, 3000, o.end_silence_ms)
         o.pad_ms = num("padMs", 0, 1000, o.pad_ms)
+        return o.for_profile(o.profile)
+
+    def for_profile(self, profile: str) -> "ProcessingOptions":
+        """These options as `profile` runs them (the toggles apply to every profile but "original")."""
+        o = replace(self, profile=profile)
+        o.voice_isolation = profile in ("isolation", "combined")
+        o.enhancement = profile in ("enhance", "combined")
+        if profile == "original":
+            o.highpass = o.gain = o.noise_suppression = o.trim = False
         return o
+
+    def as_json(self) -> dict:
+        return {
+            "profile": self.profile,
+            "highpass": self.highpass,
+            "highpassHz": self.highpass_hz,
+            "gain": self.gain,
+            "noiseSuppression": self.noise_suppression,
+            "voiceIsolation": self.voice_isolation,
+            "isolationModel": self.isolation_model,
+            "isolationPost": self.isolation_post,
+            "enhancement": self.enhancement,
+            "vad": self.vad,
+            "trim": self.trim,
+            "minSpeechMs": self.min_speech_ms,
+            "endSilenceMs": self.end_silence_ms,
+        }
 
 
 class IsolationRejected(Exception):
     """VOICE_ISOLATION_FALLBACK=reject and isolation could not run: the audio is not trusted."""
+
+
+@dataclass
+class PipelineOutput(AudioProcessingResult):
+    listen: np.ndarray | None = None  # the processed version at its own rate, before the STT branch
+    listen_rate: int = 0
 
 
 async def run_pipeline(
@@ -94,10 +146,10 @@ async def run_pipeline(
     keep=None,
     fallback: str = "original",
     lab: bool = False,
-) -> AudioProcessingResult:
+    call_id: str | None = None,
+) -> PipelineOutput:
     """
-    Run the stages on mono float samples. `keep(stage, samples, rate)` is called with each stage's
-    output (the lab stores them for inspection). Never raises for a failing optional stage, except
+    Run `opts.profile` on mono float samples. Never raises for a failing optional stage, except
     IsolationRejected under the "reject" fallback.
     """
     started = time.perf_counter()
@@ -115,11 +167,11 @@ async def run_pipeline(
             return
         t = time.perf_counter()
         before = level_db(x)
-        x, notes = fn(x)
+        x, status, notes = fn(x)
         stages.append(
             StageResult(
                 name,
-                "ran",
+                status,
                 (time.perf_counter() - t) * 1000,
                 sample_rate_in=sample_rate,
                 sample_rate_out=sample_rate,
@@ -128,18 +180,24 @@ async def run_pipeline(
                 notes=notes,
             )
         )
+        if keep and status == "ran":
+            keep(name, x, sample_rate)
 
-    timed("highpass", opts.highpass, lambda a: (highpass(a, sample_rate), ["75 Hz"]))
+    timed(
+        "highpass",
+        opts.highpass,
+        lambda a: (highpass(a, sample_rate, opts.highpass_hz), "ran", [f"{opts.highpass_hz:.0f} Hz"]),
+    )
 
-    def _gain(a: np.ndarray) -> tuple[np.ndarray, list[str]]:
-        out, g = normalize_gain(a)
-        return out, [f"x{g:.2f}"]
+    def _gain(a: np.ndarray) -> tuple[np.ndarray, str, list[str]]:
+        out, g = conservative_gain(a)
+        if g == 1.0:
+            return a, "bypassed", ["loud enough: unchanged"]
+        return out, "ran", [f"x{g:.2f} ({20 * np.log10(g):+.1f} dB)"]
 
     timed("gain", opts.gain, _gain)
-    if keep and (opts.highpass or opts.gain):
-        keep("conditioned", x, sample_rate)
 
-    # Noise suppression (CleanVoice): noise only, not other voices.
+    # Noise suppression (CleanVoice service): noise only, not other voices.
     if not opts.noise_suppression:
         stages.append(StageResult("noise_suppression", "disabled", provider="cleanvoice"))
     else:
@@ -165,29 +223,44 @@ async def run_pipeline(
         stage.ms = (time.perf_counter() - t) * 1000
         stages.append(stage)
         if keep and stage.status == "ran":
-            keep("denoised", x, sample_rate)
+            keep("noise_suppression", x, sample_rate)
 
-    # Voice isolation: suppress competing voices.
-    provider = iso.provider(opts.isolation_provider)
+    # Voice isolation (Nearfield, 16 kHz): suppress the voices further from the microphone.
     if not opts.voice_isolation:
-        stages.append(StageResult("voice_isolation", "disabled", provider=opts.isolation_provider))
-    elif provider is None or not provider.available():
-        stage = StageResult(
-            "voice_isolation", "unavailable", provider=opts.isolation_provider, error="provider_not_configured"
-        )
-        stages.append(stage)
-        if fallback == "reject":
-            raise IsolationRejected(stage.error)
+        stages.append(StageResult("voice_isolation", "disabled", provider="nearfield"))
     else:
-        x, stage = await provider.process_clip(x, sample_rate, lab=lab)
+        x, stage = await iso.isolate(x, sample_rate, opts.isolation_model, opts.isolation_post, call_id=call_id)
         stages.append(stage)
         if stage.status != "ran" and fallback == "reject":
-            raise IsolationRejected(stage.error)
+            raise IsolationRejected(stage.error or stage.status)
+        sample_rate = stage.sample_rate_out or sample_rate
         if keep and stage.status == "ran":
-            keep("isolated", x, sample_rate)
+            keep("voice_isolation", x, sample_rate)
 
-    # The rate every STT engine here takes.
-    if sample_rate != STT_RATE:
+    # Enhancement (DeepFilterNet3, 48 kHz): noise, not voices. Lab only.
+    if not opts.enhancement:
+        stages.append(StageResult("enhancement", "disabled", provider="deepfilternet3"))
+    else:
+        x, stage = await enh.enhance(x, sample_rate)
+        stages.append(stage)
+        sample_rate = stage.sample_rate_out or sample_rate
+        if keep and stage.status == "ran":
+            keep("enhancement", x, sample_rate)
+
+    listen, listen_rate = x, sample_rate
+
+    # The STT branch: 16 kHz, the rate every engine here takes. The original profile skips it (bypass).
+    if opts.profile == "original":
+        stages.append(
+            StageResult(
+                "resample",
+                "disabled",
+                sample_rate_in=sample_rate,
+                sample_rate_out=sample_rate,
+                notes=["bypass: STT gets the recording as it is"],
+            )
+        )
+    elif sample_rate != STT_RATE:
         t = time.perf_counter()
         x = resample(x, sample_rate, STT_RATE)
         stages.append(
@@ -197,9 +270,20 @@ async def run_pipeline(
                 1000 * (time.perf_counter() - t),
                 sample_rate_in=sample_rate,
                 sample_rate_out=STT_RATE,
+                notes=["for STT only"],
             )
         )
         sample_rate = STT_RATE
+    else:
+        stages.append(
+            StageResult(
+                "resample",
+                "bypassed",
+                sample_rate_in=sample_rate,
+                sample_rate_out=sample_rate,
+                notes=["already 16 kHz"],
+            )
+        )
 
     vad: VadResult | None = None
     detector = VADS.get(opts.vad)
@@ -226,7 +310,7 @@ async def run_pipeline(
     if opts.trim and vad is not None:
         t = time.perf_counter()
         before_ms = len(x) / sample_rate * 1000
-        x = keep_segments(x, sample_rate, vad.segments)
+        x = trim_edges(x, sample_rate, vad.segments)
         stages.append(
             StageResult(
                 "trim",
@@ -234,7 +318,7 @@ async def run_pipeline(
                 (time.perf_counter() - t) * 1000,
                 sample_rate_in=sample_rate,
                 sample_rate_out=sample_rate,
-                notes=[f"{before_ms - len(x) / sample_rate * 1000:.0f} ms removed"],
+                notes=[f"{before_ms - len(x) / sample_rate * 1000:.0f} ms removed (edges only)"],
             )
         )
     else:
@@ -242,7 +326,7 @@ async def run_pipeline(
 
     if keep:
         keep("final", x, sample_rate)
-    return AudioProcessingResult(
+    return PipelineOutput(
         samples=x,
         sample_rate=sample_rate,
         stages=stages,
@@ -250,6 +334,8 @@ async def run_pipeline(
         input_sample_rate=input_rate,
         input_duration_ms=input_ms,
         total_ms=(time.perf_counter() - started) * 1000,
+        listen=listen,
+        listen_rate=listen_rate,
     )
 
 
@@ -262,19 +348,21 @@ def live_options(route: str) -> ProcessingOptions | None:
     server_vad = env("SERVER_VAD", "off").lower()
     if not isolate and server_vad not in ("energy", "silero"):
         return None
+    model = env("NEARFIELD_QUALITY", nearfield.DEFAULT_MODEL).lower()
     return ProcessingOptions(
-        highpass=False,  # the browser already did; the phone line is band-limited
-        gain=False,
-        noise_suppression=False,  # transcribe(clean=True) still runs CleanVoice as before
+        profile="isolation" if isolate else "minimal",
         voice_isolation=isolate,
-        isolation_provider=env("VOICE_ISOLATION_PROVIDER", "inworld"),
+        isolation_model=model if model in nearfield.LOOKAHEAD else nearfield.DEFAULT_MODEL,
+        isolation_post=env("NEARFIELD_POST", nearfield.DEFAULT_POST).lower()
+        if env("NEARFIELD_POST", nearfield.DEFAULT_POST).lower() in nearfield.POSTS
+        else nearfield.DEFAULT_POST,
         vad=server_vad if server_vad in ("energy", "silero") else "off",
         trim=server_vad in ("energy", "silero"),
         end_silence_ms=500.0,
     )
 
 
-async def prepare_for_stt(wav: bytes, route: str) -> bytes:
+async def prepare_for_stt(wav: bytes, route: str, call_id: str | None = None) -> bytes:
     """
     A live turn's utterance before STT. With every flag off (the default) this returns `wav` itself.
     Raises IsolationRejected only under VOICE_ISOLATION_FALLBACK=reject.
@@ -287,7 +375,7 @@ async def prepare_for_stt(wav: bytes, route: str) -> bytes:
     except ValueError:
         return wav
     fallback = "reject" if env("VOICE_ISOLATION_FALLBACK", "original").lower() == "reject" else "original"
-    result = await run_pipeline(samples, rate, opts, fallback=fallback)
+    result = await run_pipeline(samples, rate, opts, fallback=fallback, call_id=call_id)
     iso_stage = result.stage("voice_isolation")
     log.info(
         "[audio] %s turn: isolation=%s (%s ms) vad=%s total=%.0f ms",
@@ -307,11 +395,11 @@ async def prepare_live(wav: bytes, route: str, call_id: str | None = None) -> by
     `prepare_for_stt` for a live turn that must never fail because of preprocessing: an unexpected
     error passes the original audio on; a rejection (fallback "reject") becomes silence, which STT
     reports as nothing heard, so the agent asks again instead of acting on untrusted audio.
+    Then the speaker check (SPEAKER_CHECK) mutes voices that are not the caller's.
     """
     try:
-        out = await prepare_for_stt(wav, route)
+        out = await prepare_for_stt(wav, route, call_id)
         if call_id and speaker.enabled_for(route):
-            # Other people's voices muted, the caller's kept (SPEAKER_CHECK; see app/audio/speaker.py).
             out, _ = await asyncio.to_thread(speaker.check, call_id, out)
         return out
     except IsolationRejected:

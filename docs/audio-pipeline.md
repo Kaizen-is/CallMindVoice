@@ -84,21 +84,23 @@ person close enough to pass the energy VAD is transcribed with the caller.
 
 ### Preprocessing pipeline (backend `app/audio/`)
 
-`decode → high-pass → gain → noise suppression → voice isolation → resample
-16 kHz → VAD → trim`. Every stage returns a `StageResult` whose `status` is the
+Profiles since 26 Nov: original (true bypass), minimal STT, voice isolation, enhancement,
+combined (`docs/audio-resource-requirements.md` §5). `decode → [high-pass] → [gain] →
+[noise suppression] → [voice isolation, 16 kHz] → [enhancement, 48 kHz] → STT branch: 16 kHz →
+VAD → [trim edges]`; high-pass, gain and trim are off unless asked for, and the audio stays at its
+own rate until a model needs another (the 26 Nov quality audit: §3 of that document). Every stage
+returns a `StageResult` whose `status` is the
 truth: `ran`, `bypassed` (ran, changed nothing), `disabled`, `unavailable`,
 `failed`. Noise suppression (`cleanvoice`) and voice isolation are separate
 stages. Interfaces (`app/audio/types.py`): `AudioFrame`,
 `AudioStreamProcessor`, `NoiseSuppressionProcessor`, `VoiceIsolationProcessor`,
 `VADProcessor`, `TurnStateController`, `AudioProcessingResult`.
 
-- **Voice isolation**: provider `inworld` = Inworld voice-isolator (Apache-2.0,
-  48 kHz, PyTorch, ~60M parameters) as a **sidecar**
-  (`backend/tools/voice_isolator_sidecar.py`, `POST /isolate`), so the backend
-  does not need torch. It runs at the input's own rate before resampling; a
-  lower-rate input is flagged ("upsampled, missing band not restored", and for
-  8 kHz "no telephony-specific model"). Its model card: it keeps the **louder**
-  voice — dominant-speaker isolation, not caller identification.
+- **Voice isolation**: Nearfield v2.3 `best` in the API process (`app/audio/nearfield.py`,
+  `isolation.py`, `models/nearfield/`, Apache-2.0, 2.4 MB, onnxruntime). It keeps the voice
+  **nearest** the microphone; its output is 16 kHz and is reported as 16 kHz. Measurements,
+  choice of post-processing and what it cannot do: `docs/audio-resource-requirements.md` §4.
+  (Until 26 Nov: the Inworld sidecar, removed; its measurement stays below for the record.)
 - **VAD**: `energy` (always available) and `silero` (Silero VAD 6.3, MIT,
   `models/silero-vad/silero_vad.onnx`, 2.2 MB, on onnxruntime — no torch; model
   loaded once per process, state per stream; tensors as in silero-vad's
@@ -122,7 +124,8 @@ stages. Interfaces (`app/audio/types.py`): `AudioFrame`,
   noise and on a quiet speaker. Neither tells the caller from another person.
   Speed: 86.6 s of audio in 238 ms on one CPU thread (RTF 0.003).
 - **Live turns**: `prepare_live()` runs before STT in the phone, Playground and
-  demo routes. With the flags off (default) it returns the bytes untouched.
+  demo routes. With the flags off (default) it returns the bytes untouched; with
+  `VOICE_ISOLATION_BROWSER=1` browser turns go through Nearfield from the call's saved state.
 - **Fallback**: `VOICE_ISOLATION_FALLBACK=original` passes the original audio
   when isolation cannot run (the stage says `failed`/`unavailable`);
   `reject` turns that utterance into "nothing heard", so audio of uncertain
@@ -145,7 +148,7 @@ API: `GET /api/audio/capabilities`, `POST /api/audio/process` (multipart `file`
 = 16-bit WAV at its own rate, `options` = JSON), `GET /api/audio/clip/{token}`.
 `POST /api/speech/stt` is unchanged.
 
-### Voice isolation measured (26 Nov)
+### Voice isolation measured (26 Nov, Inworld — since removed)
 
 Inworld Voice Isolator v1 (offline model), installed on the dev PC (`.voice-isolator/`,
 CPU PyTorch 2.15) and run through the backend's own provider and sidecar. Three pairs of
@@ -175,7 +178,8 @@ checked transcripts:
 
 ### Speaker check (26 Nov)
 
-Without a GPU, the answer to competing speakers is a speaker check rather than isolation
+Without a GPU, the first answer to competing speakers was a speaker check rather than isolation
+(Nearfield was added later the same day and runs before it)
 (`backend/app/audio/speaker.py`, `SPEAKER_CHECK=browser`). It runs after the browser has sent a
 finished phrase and before STT:
 
@@ -225,16 +229,13 @@ runtime (14.8 MB wasm, cached by the browser after the first call) and the model
 
 ## 4. Configuration
 
-All in `.env.example`: `AUDIO_LAB`, `VOICE_ISOLATION_{PROVIDER,URL,MODEL,DEVICE,
-TIMEOUT_MS}`, `VOICE_ISOLATION_BROWSER`, `VOICE_ISOLATION_PHONE`,
-`VOICE_ISOLATION_FALLBACK`, `SILERO_VAD_MODEL`, `SERVER_VAD`, and for the
-bridge `VAD_BARGE_WHILE_THINKING`, `VAD_REARM_MS` (plus the existing `VAD_*`).
+All in `.env.example`: `AUDIO_LAB`, `NEARFIELD_{MODEL,QUALITY,POST}`, `VOICE_ISOLATION_BROWSER`,
+`VOICE_ISOLATION_PHONE`, `VOICE_ISOLATION_FALLBACK`, `DEEPFILTER_BIN`, `DEEPFILTER_ATTEN_DB`,
+`SILERO_VAD_MODEL`, `SERVER_VAD`, `SPEAKER_CHECK*`, and for the bridge
+`VAD_BARGE_WHILE_THINKING`, `VAD_REARM_MS` (plus the existing `VAD_*`).
 
-Needs installing / downloading (not done on the dev PC):
-- Voice isolation: torch + the Inworld package + its weights (Hugging Face) on
-  the sidecar host; start the sidecar, set `VOICE_ISOLATION_URL`.
-- Silero: the model is in the repo; the server needs `onnxruntime`
-  (`pip install -e ".[vad]"` in `backend/`). Installed on the dev PC.
+Needs installing: `onnxruntime` and `sherpa-onnx` (`pip install -e ".[vad,zipformer]"` in
+`backend/`); the models are in the repo. Optional for the lab: the `deep-filter` executable.
 
 ## 5. Running and testing
 
@@ -245,9 +246,8 @@ Needs installing / downloading (not done on the dev PC):
   record, press "Qayta ishlash".
 - Live debug: Playground with `?voiceDebug=1`.
 
-**Measuring (still to do with real audio).** The automated tests use synthetic
-signals and a scripted isolator: they prove the plumbing and the gating rules,
-not separation quality. To measure: record (a) caller alone, (b) background
+**Measuring.** `backend/tools/isolation_bench.py` (isolation on real speech, synthetic rooms)
+and `backend/tools/audio_bench.py` (CPU and memory for 1-3 calls). Still to do with real audio: record (a) caller alone, (b) background
 speaker alone, (c) both at once, (d) background louder, (e) quiet caller, in
 Uzbek, Russian and mixed, in the office and on a phone line; run them through
 the lab with isolation on/off and compare WER with a reference; for live calls
@@ -255,16 +255,15 @@ count false barge-ins and wrong-speaker turns in the debug view.
 
 ## 6. Limitations (be explicit)
 
-- No component identifies **which** speaker is the caller. The browser gate and
-  the Inworld model both prefer the **dominant** (loudest/closest) voice; a
-  louder background speaker can still win. Browser AGC narrows level
-  differences after long silences.
+- Only the speaker check asks **which** speaker is the caller, and only from the first turn on.
+  The browser gate prefers the loudest voice, Nearfield the nearest one. Browser AGC narrows
+  level differences after long silences.
 - Silero runs live in the browser (above), but voice isolation does not (no in-browser model): live
-  browser turns can only use it server-side after the browser VAD has decided
-  the turn (`VOICE_ISOLATION_BROWSER`).
+  browser turns use it server-side after the browser VAD has decided the turn
+  (`VOICE_ISOLATION_BROWSER`); interruptions are checked against the caller's voice by the server
+  (`/api/playground/verify`, Playground only).
 - The phone fix is in `bridge.py` only; production uses `bridge.mjs` until the
   switch. No 8 kHz isolation model is configured.
-- The Inworld sidecar is written against its README and not yet run here.
-  Isolation latency on CPU is unmeasured (64M parameters per clip, likely
-  hundreds of ms; the 1.5 s timeout falls back).
+- Nearfield made a steady-fan-noise scene worse (`docs/audio-resource-requirements.md` §4) and
+  does not separate two voices at the same distance.
 - Voice isolation or speaker similarity is never authentication.

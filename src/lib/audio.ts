@@ -29,6 +29,8 @@ export interface Recording {
   /** Like `stop`, but the samples are kept raw so pieces can be joined. */
   stopRaw: () => Promise<RawAudio>;
   cancel: () => void;
+  /** The audio recorded so far, as the STT WAV, without stopping (null if nothing yet). */
+  peek: () => Promise<Blob | null>;
   /** Live mic stream — callers attach analysers for VAD / level metering. */
   stream: MediaStream;
 }
@@ -114,6 +116,32 @@ export async function startRecording(sessionStream?: MediaStream): Promise<Recor
     },
     stop: () => stopRaw().then((raw) => ({ ...joinRecordings([raw]), encoded: raw.encoded })),
     stopRaw,
+    peek: () =>
+      new Promise<Blob | null>((resolve) => {
+        if (settled || mr.state !== 'recording') {
+          resolve(null);
+          return;
+        }
+        const keep = mr.ondataavailable;
+        // The chunks so far start with the container header, so together they decode on their own.
+        mr.ondataavailable = (e) => {
+          keep?.call(mr, e);
+          mr.ondataavailable = keep;
+          if (!chunks.length) {
+            resolve(null);
+            return;
+          }
+          decode16k(new Blob(chunks, { type: mr.mimeType || 'audio/webm' }))
+            .then((raw) => resolve(joinRecordings([raw]).wav))
+            .catch(() => resolve(null));
+        };
+        try {
+          mr.requestData();
+        } catch {
+          mr.ondataavailable = keep;
+          resolve(null);
+        }
+      }),
   };
 }
 

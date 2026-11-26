@@ -281,7 +281,7 @@ export function SttLab({
 
       <div className="grid gap-4 lg:grid-cols-[1fr_360px]">
         {/* ── MAIN: input + result ── */}
-        <div className="space-y-4">
+        <div className="min-w-0 space-y-4">
           <Card padded={false}>
             <div className="flex items-center justify-between gap-2 px-5 py-4 hairline-b">
               <div className="flex items-center gap-2">
