@@ -272,10 +272,17 @@ async def verify(request: Request, session: LoggedIn) -> Response:
         return _error("ended", 410)
     if not speaker.enabled_for("browser"):
         return JSONResponse({"verdict": "unknown", "reason": "speaker_check_off"})
-    wav = await audio.read()
-    if iso.primed(call_id):
-        wav = await prepare_for_stt(wav, "browser", call_id)
-    verdict = await asyncio.to_thread(speaker.verify, call_id, wav)
+    raw = await audio.read()
+    isolated = await prepare_for_stt(raw, "browser", call_id) if iso.primed(call_id) else raw
+    verdict = await asyncio.to_thread(speaker.verify, call_id, isolated)
+    if isolated is not raw and verdict.reason == "too_short":
+        # Isolation left (almost) nothing of a voice that is clearly there: a voice further away
+        # than the caller, so not them.
+        before = await asyncio.to_thread(speaker.verify, call_id, raw)
+        if before.speech_ms >= speaker.VERIFY_MIN_SPEECH_MS:
+            verdict = speaker.Verdict(
+                "other", before.score, "removed_by_isolation", before.speech_ms, verdict.ms + before.ms
+            )
     return JSONResponse(verdict.as_json(), headers={"Cache-Control": "no-store"})
 
 
