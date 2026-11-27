@@ -16,8 +16,8 @@ export function demoLang(value: unknown): DemoLang {
  * heard, the reply text, then the reply's voice one sentence at a time.
  */
 export type DemoEvent =
-  | { t: 'call'; callId: string; voiceFilter?: boolean }
-  | { t: 'heard'; text: string; speaker?: SpeakerCheck }
+  | { t: 'call'; callId: string; voiceFilter?: boolean; voiceIsolation?: boolean }
+  | { t: 'heard'; text: string; speaker?: SpeakerCheck; isolation?: IsolationReport }
   | { t: 'reply'; text: string; lang: Locale; end: 'transfer' | null; ms?: Record<string, number> }
   /** The reply so far, grown by the next sentence about to be voiced. */
   | { t: 'more'; text: string }
@@ -34,6 +34,18 @@ export type DemoEvent =
   | { t: 'voice'; ok: false }
   | { t: 'error'; code: string }
   | { t: 'done' };
+
+/** What the server's voice isolation did with a phrase (VOICE_ISOLATION_BROWSER; backend/app/audio/isolation.py). */
+export interface IsolationReport {
+  status: 'ran' | 'failed' | 'unavailable' | 'skipped' | 'disabled';
+  model: string;
+  ms: number;
+  levelInDb: number | null;
+  levelOutDb: number | null;
+  /** Started from the model state learned on the call's first phrase. */
+  continued: boolean;
+  error: string | null;
+}
 
 /**
  * What the server's speaker check did with a phrase (SPEAKER_CHECK; backend/app/audio/speaker.py):

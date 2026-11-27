@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Card } from '@/components/ui/primitives';
 import type { TurnPhase, VoiceDebugEvent } from '@/lib/voice/turn-gate';
 import type { NeuralVadSnapshot } from '@/lib/voice/neural-vad';
-import type { SpeakerCheck } from '@/lib/demo-shared';
+import type { IsolationReport, SpeakerCheck } from '@/lib/demo-shared';
 
 /**
  * Live voice debugging for the Playground (developer view, off by default):
@@ -65,6 +65,16 @@ const PHASE_TONE: Record<TurnPhase, string> = {
   error: 'bg-danger-soft text-danger',
 };
 
+/** The server's voice isolation, as it really ran (not a setting read from this page). */
+function isolationText(on: boolean | null, last: IsolationReport | null): string {
+  if (on === null) return 'no call yet';
+  if (!on) return 'off (VOICE_ISOLATION_BROWSER)';
+  if (!last) return 'on · waiting for a phrase';
+  if (last.status !== 'ran') return `${last.status}${last.error ? `: ${last.error}` : ''} (original audio used)`;
+  const db = (v: number | null) => (v === null ? '?' : v.toFixed(0));
+  return `ran ${last.ms} ms · ${last.continued ? 'call state' : 'first phrase'} · ${db(last.levelInDb)} → ${db(last.levelOutDb)} dB`;
+}
+
 export function VoiceDebugPanel({
   events,
   getPhase,
@@ -73,6 +83,8 @@ export function VoiceDebugPanel({
   getVadSnapshot,
   level,
   speakerCheck,
+  isolationOn = null,
+  isolation = null,
 }: {
   events: VoiceDebugEvent[];
   getPhase: () => TurnPhase;
@@ -82,6 +94,10 @@ export function VoiceDebugPanel({
   level: number;
   /** The server's speaker check on the last phrase (null: off or not yet). */
   speakerCheck?: SpeakerCheck | null;
+  /** Whether the server isolates the caller's voice in this call (null: no call yet). */
+  isolationOn?: boolean | null;
+  /** What isolation did on the last phrase. */
+  isolation?: IsolationReport | null;
 }) {
   const [, tick] = useState(0);
   useEffect(() => {
@@ -113,7 +129,7 @@ export function VoiceDebugPanel({
         <dt className="text-ink-3">Gating</dt>
         <dd className="text-right text-ink">strict (thinking ignores the mic)</dd>
         <dt className="text-ink-3">Voice isolation</dt>
-        <dd className="text-right text-ink">browser: none (see Nutqni matnga lab)</dd>
+        <dd className="text-right text-ink">{isolationText(isolationOn, isolation)}</dd>
       </dl>
       <div className="mt-3 rounded-[10px] bg-surface-2 p-2.5 text-[12px]">
         <div className="flex items-center justify-between gap-2">

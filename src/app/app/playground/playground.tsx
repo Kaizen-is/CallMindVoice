@@ -22,7 +22,7 @@ import { playTtsStream } from '@/lib/tts-stream';
 import { decodePcm, speakWithBrowser, VoiceOut } from '@/app/demo/voice-out';
 import { IconHandset, IconHangUp } from '@/app/demo/icons';
 import { readCallEvents, type TurnDetail } from '@/lib/playground-shared';
-import type { SpeakerCheck } from '@/lib/demo-shared';
+import type { IsolationReport, SpeakerCheck } from '@/lib/demo-shared';
 import { ModelMenu } from '@/components/ui/model-menu';
 import {
   GEMINI_TTS,
@@ -343,6 +343,9 @@ export function Playground({
   /** Set below, once the live transcript exists: drops room words heard between turns. */
   const liveQuietResetRef = useRef<() => void>(() => {});
   const [speakerCheck, setSpeakerCheck] = useState<SpeakerCheck | null>(null);
+  /** The server's voice isolation in this call (null: no call yet) and what it did on the last phrase. */
+  const [isolationOn, setIsolationOn] = useState<boolean | null>(null);
+  const [isolation, setIsolation] = useState<IsolationReport | null>(null);
   /** The server learned this call's caller (it forgets them at hang-up): interruptions can be checked. */
   const [voiceprintReady, setVoiceprintReady] = useState(false);
   const verifyInterruption = async (wav: Blob): Promise<BargeInVerdict> => {
@@ -771,10 +774,12 @@ export function Playground({
           callIdRef.current = event.callId;
           setCallId(event.callId);
           setVoiceFilter(event.voiceFilter === true);
+          setIsolationOn(event.voiceIsolation === true);
           rememberChat(selectedAgentId, event.callId);
         } else if (event.t === 'heard' && userMsgId) {
           heardBack = true;
           setSpeakerCheck(event.speaker ?? null);
+          setIsolation(event.isolation ?? null);
           if (event.speaker?.status === 'enrolled' || event.speaker?.status === 'checked') setVoiceprintReady(true);
           live.reset();
           const heard = event.text.trim();
@@ -970,6 +975,7 @@ export function Playground({
     setVoiceFilter(null);
     setSpeakerCheck(null);
     setVoiceprintReady(false);
+    setIsolation(null);
     setMuted(false);
     setMicMuted(false);
     setCallPhase('connecting');
@@ -1602,6 +1608,8 @@ export function Playground({
               getVadSnapshot={getVadSnapshot}
               level={voiceLevel}
               speakerCheck={speakerCheck}
+              isolationOn={isolationOn}
+              isolation={isolation}
             />
           )}
           <Card>

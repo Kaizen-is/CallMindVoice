@@ -37,6 +37,7 @@ MIN_PRIME_SPEECH_DB = -50.0  # a first turn quieter than this teaches the model 
 
 _calls: OrderedDict[str, tuple[nearfield.Snapshot, float]] = OrderedDict()
 _calls_lock = threading.Lock()
+_last: OrderedDict[str, dict] = OrderedDict()  # what isolation did on each call's last phrase
 
 
 def describe() -> dict:
@@ -81,11 +82,40 @@ def _remember(call_id: str, snap: nearfield.Snapshot) -> None:
 def forget(call_id: str) -> None:
     with _calls_lock:
         _calls.pop(call_id, None)
+        _last.pop(call_id, None)
 
 
 def reset() -> None:
     with _calls_lock:
         _calls.clear()
+        _last.clear()
+
+
+def note(call_id: str, stage: StageResult) -> None:
+    """Remember what isolation did on this call's phrase, for the page (held during a prefetch)."""
+    info = {
+        "status": stage.status,
+        "model": stage.model,
+        "ms": round(stage.ms),
+        "levelInDb": None if stage.level_in_db is None else round(stage.level_in_db, 1),
+        "levelOutDb": None if stage.level_out_db is None else round(stage.level_out_db, 1),
+        "continued": "call state: continued" in stage.notes,
+        "error": stage.error,
+    }
+
+    def remember() -> None:
+        with _calls_lock:
+            _last[call_id] = info
+            _last.move_to_end(call_id)
+            while len(_last) > MAX_CALLS:
+                _last.popitem(last=False)
+
+    callstate.change(remember)
+
+
+def last_turn(call_id: str) -> dict | None:
+    with _calls_lock:
+        return _last.get(call_id)
 
 
 def primed(call_id: str) -> bool:

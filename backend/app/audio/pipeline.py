@@ -410,6 +410,8 @@ async def prepare_for_stt(wav: bytes, route: str, call_id: str | None = None) ->
     fallback = "reject" if env("VOICE_ISOLATION_FALLBACK", "original").lower() == "reject" else "original"
     result = await run_pipeline(samples, rate, opts, fallback=fallback, call_id=call_id)
     iso_stage = result.stage("voice_isolation")
+    if call_id and iso_stage and opts.voice_isolation:
+        iso.note(call_id, iso_stage)  # the page's debug view shows what isolation did
     log.info(
         "[audio] %s turn: isolation=%s (%s ms) vad=%s total=%.0f ms",
         route,

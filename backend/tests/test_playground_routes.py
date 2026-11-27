@@ -355,7 +355,7 @@ def test_streamed_words_give_way_to_the_audio_when_voices_are_filtered(api, sql,
     # speaker check on, the phrase's audio is what counts (and the call says so up front).
     agent_id = _seed_agent(sql)
     events = _events(api.post("/playground/call", json={"agentId": agent_id, "lang": "uz"}))
-    assert events[0]["voiceFilter"] is False
+    assert events[0]["voiceFilter"] is False and events[0]["voiceIsolation"] is False
     monkeypatch.setenv("SPEAKER_CHECK", "browser")
     events = _events(api.post("/playground/call", json={"agentId": agent_id, "lang": "uz"}))
     assert events[0]["voiceFilter"] is True

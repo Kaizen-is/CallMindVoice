@@ -105,7 +105,14 @@ async def call(request: Request, session: LoggedIn) -> Response:
     async def work(send: Send, signal: Signal) -> None:
         # voiceFilter: other voices are removed on the server, so a streaming model's words (heard
         # from the raw microphone) must not stand in for the audio.
-        send({"t": "call", "callId": call_id, "voiceFilter": voice_filter_on("browser")})
+        send(
+            {
+                "t": "call",
+                "callId": call_id,
+                "voiceFilter": voice_filter_on("browser"),
+                "voiceIsolation": _isolation_on(),
+            }
+        )
         text = await playground_opening(agent, lang)
         if not text:
             # No greeting saved: the line is simply open for the caller to speak first.
@@ -191,7 +198,15 @@ async def turn(request: Request, session: LoggedIn) -> Response:
                 return
             stt_ms = js_round((time.perf_counter() - started) * 1000)
             checked = speaker_decision(call_id) if not streamed else None
-            send({"t": "heard", "text": heard["text"], **({"speaker": checked.as_json()} if checked else {})})
+            isolated = iso.last_turn(call_id) if not streamed and _isolation_on() else None
+            send(
+                {
+                    "t": "heard",
+                    "text": heard["text"],
+                    **({"speaker": checked.as_json()} if checked else {}),
+                    **({"isolation": isolated} if isolated else {}),
+                }
+            )
             if heard["text"]:
                 filler = filler_for(agent, call_id, heard["text"], pick)
                 if filler:
@@ -250,6 +265,11 @@ async def turn(request: Request, session: LoggedIn) -> Response:
         send({"t": "done"})
 
     return event_stream(work)
+
+
+def _isolation_on() -> bool:
+    opts = live_options("browser")
+    return bool(opts and opts.voice_isolation)
 
 
 # The first second or so of an interruption: 16 kHz mono, a few tens of KB.
