@@ -5,6 +5,7 @@ import { test } from 'node:test';
 
 import {
   DEFAULT_GATE,
+  GUARDED_START,
   phaseOf,
   SpeakerLevel,
   speechLikeness,
@@ -96,4 +97,24 @@ test('hook states map onto the shared turn phases', () => {
   assert.equal(phaseOf('user_speaking'), 'capturing');
   assert.equal(phaseOf('listening', { inTailGuard: true }), 'rearming');
   assert.equal(phaseOf('listening'), 'listening');
+});
+
+test('guarded start: no interruption of the greeting and a higher bar until the caller has spoken', () => {
+  const guarded = new SpeakerLevel({ ...DEFAULT_GATE, ...GUARDED_START });
+  const floor = 0.004;
+  const base = 0.012; // the usual bar: max(MIN_VOICE_RMS, 3 x floor)
+  assert.equal(guarded.interruptionsOpen(), false); // room talk cannot cut the opening off
+  assert.equal(guarded.startThreshold(base, floor), 0.03); // talk across the room (0.015-0.03) stays out
+  assert.equal(guarded.startThreshold(base, 0.008), 0.048); // a noisy room: 6 x its floor
+  learn(guarded, 0.06); // the caller's first turn
+  assert.equal(guarded.interruptionsOpen(), true);
+  assert.equal(guarded.startThreshold(base, floor), base); // from then on the caller's level gate decides
+  guarded.reset(); // a new call starts guarded again
+  assert.equal(guarded.interruptionsOpen(), false);
+});
+
+test('the default gate keeps the start unguarded (the demos behave as before)', () => {
+  const level = new SpeakerLevel();
+  assert.equal(level.interruptionsOpen(), true);
+  assert.equal(level.startThreshold(0.012, 0.004), 0.012);
 });

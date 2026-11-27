@@ -57,6 +57,12 @@ flowchart TD
    | Interrupt the agent | 320 ms of Silero speech that is louder than the agent's predicted echo and at least half the caller's level. Once the server knows the caller's voice, the agent is first turned down and the first 0.8 s is checked (`/api/playground/verify`): only a confident "not the caller" lets the agent go on (Playground). The browser's own fallback voice can't be interrupted (no echo reference). |
    | After the agent | A 450 ms guard so the agent's last syllable and the room don't open a turn. |
 
+   **Guarded start (Playground, 27 Nov):** until the caller has made a turn, room talk must not
+   become the call's first phrase, from which the caller's voice and level are learned (a
+   colleague heard first would then be "the caller"). So nothing interrupts the agent's opening
+   before the caller has spoken (`before_first_phrase`), and a first phrase must reach 6x the
+   room's noise floor and 0.03 RMS (`first_phrase_bar`; a voice at the microphone is ~0.05-0.07
+   with the browser's gain control). `GUARDED_START` in `turn-gate.ts`; the demos keep the old gate.
    Each phrase gets a **turn id**; it is submitted once (`TurnLedger`), and results of older turns
    are dropped. When Silero isn't live (loading, failed, or stalled for 250 ms) the energy rules
    decide alone.

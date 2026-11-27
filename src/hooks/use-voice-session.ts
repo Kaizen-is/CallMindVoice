@@ -670,7 +670,10 @@ export function useVoiceSession({
           predictedEcho * ECHO_MARGIN,
           inTail ? lastAiThresholdRef.current : 0,
         );
-        const loudEnough = rms >= threshold;
+        // Before the caller has made a turn (guarded start): a phrase must stand out of the room.
+        const bar = speaker.startThreshold(threshold, noiseFloorRef.current);
+        const loudEnough = rms >= bar;
+        if (rms >= threshold && !loudEnough) debug('rejected', { reason: 'first_phrase_bar', level: rms });
         // Loud enough to be speech, but far quieter than the caller's own voice: someone else.
         const primary = loudEnough && speaker.allowsStart(rms);
         // And shaped like a voice: a car, wind or a fan is loud but has no voice-band structure, and
@@ -755,6 +758,10 @@ export function useVoiceSession({
         }
         if (!bargeInAllowedRef.current) {
           // The browser's own voice: no echo reference and no cancellation, so no interruptions.
+        } else if (primary && !speaker.interruptionsOpen()) {
+          // The agent's opening, before the caller has said anything (guarded start): room talk
+          // here must not cut it off and become the call's first phrase.
+          if (voiceLike) debug('rejected', { reason: 'before_first_phrase', level: rms });
         } else if (now < notCallerUntilRef.current && !candidateSinceRef.current) {
           // A voice the server just judged not the caller: no new interruption for a moment.
           if (primary) debug('rejected', { reason: 'not_the_caller', level: rms });

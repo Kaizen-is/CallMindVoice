@@ -25,6 +25,7 @@ import {
 import { isRealInterruption, pauseFor, sameWords } from '@/lib/voice/endpointing';
 import { FillerGate } from '@/lib/voice/filler-gate';
 import { CallSocket, callSocketUrl, socketFields } from '@/lib/voice/call-socket';
+import { GUARDED_START } from '@/lib/voice/turn-gate';
 import { NativePilot } from './native-pilot';
 import { useLiveTranscript } from '@/hooks/use-live-transcript';
 import { useWordReveal } from '@/hooks/use-word-reveal';
@@ -503,6 +504,8 @@ export function Playground({
     getPlaybackLevel: () => outRef.current?.rms() ?? 0,
     onListeningQuiet: () => liveQuietResetRef.current(),
     onDebug: voiceDebugLog.onDebug,
+    // Room talk must not interrupt the greeting or pass for the caller's first phrase.
+    gate: GUARDED_START,
     // With voice isolation on, each phrase is isolated on the server while it is spoken.
     streamPhrases: isolationOn === true,
     postPhrasePiece: postPhrasePiece,

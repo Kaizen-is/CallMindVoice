@@ -37,6 +37,8 @@ export type RejectReason =
   | 'stale_turn' // a result for a turn that is no longer current
   | 'not_speech' // loud, but the neural VAD heard no speech in it (typing, a fan, music)
   | 'not_the_caller' // the server's speaker check: this voice is not the call's caller
+  | 'before_first_phrase' // the agent's opening: no interruptions before the caller has spoken
+  | 'first_phrase_bar' // no caller level learned yet: a first phrase must clearly stand out of the room
   | 'muted';
 
 export interface GateConfig {
@@ -56,6 +58,19 @@ export interface GateConfig {
   minVoiceBandShare: number;
   /** Maximum spectral flatness inside the band (1 = white noise, voiced speech is far lower). */
   maxFlatness: number;
+  /**
+   * Until the caller has made a turn, an interruption of the agent (its greeting) is not taken: room
+   * talk heard then would otherwise become the call's first phrase, and the voice the server learns
+   * as the caller's. True keeps interruptions allowed from the start (as before).
+   */
+  bargeInBeforeFirstPhrase: boolean;
+  /**
+   * Until the caller's level is learned, a phrase must stand out of the room: at least this many times
+   * the noise floor (0 = no extra bar) ...
+   */
+  firstPhraseNoiseRatio: number;
+  /** ... and at least this RMS (0 = none). A voice at the microphone easily passes; talk across the room does not. */
+  firstPhraseMinRms: number;
 }
 
 export const DEFAULT_GATE: GateConfig = {
@@ -70,6 +85,19 @@ export const DEFAULT_GATE: GateConfig = {
   voiceBandHz: [250, 4000],
   minVoiceBandShare: 0.55,
   maxFlatness: 0.45,
+  // Off unless a page asks (the Playground does): the demos behave as before.
+  bargeInBeforeFirstPhrase: true,
+  firstPhraseNoiseRatio: 0,
+  firstPhraseMinRms: 0,
+};
+
+/** The Playground's gate: the call's start is guarded against room talk (see the fields above). */
+export const GUARDED_START: Partial<GateConfig> = {
+  bargeInBeforeFirstPhrase: false,
+  // 6x the floor is +6 dB over the usual 3x; 0.03 RMS is about half a voice at the microphone (with
+  // the browser's gain control, a caller's learned level is typically 0.05-0.07).
+  firstPhraseNoiseRatio: 6,
+  firstPhraseMinRms: 0.03,
 };
 
 /**
@@ -131,6 +159,22 @@ export class SpeakerLevel {
 
   allowsBargeIn(rms: number): boolean {
     return this.passes(rms, this.config.bargeInRatio);
+  }
+
+  /** The caller has made a turn (their level is learned). */
+  get learned(): boolean {
+    return this.reference() > 0;
+  }
+
+  /** Talking over the agent counts at all: not before the caller's first turn when so configured. */
+  interruptionsOpen(): boolean {
+    return this.config.bargeInBeforeFirstPhrase || this.learned;
+  }
+
+  /** The level a new phrase must reach: `base`, raised until the caller's level is learned. */
+  startThreshold(base: number, noiseFloor: number): number {
+    if (this.learned) return base;
+    return Math.max(base, noiseFloor * this.config.firstPhraseNoiseRatio, this.config.firstPhraseMinRms);
   }
 
   reset(): void {
