@@ -412,6 +412,10 @@ async def prepare_for_stt(wav: bytes, route: str, call_id: str | None = None) ->
     iso_stage = result.stage("voice_isolation")
     if call_id and iso_stage and opts.voice_isolation:
         iso.note(call_id, iso_stage)  # the page's debug view shows what isolation did
+        if iso.is_background(iso_stage):
+            # What is left after isolation is far quieter than the caller: the room, not them.
+            log.info("[audio] %s turn: background (%.0f dB below the caller)", route, iso_stage.below_caller_db)
+            return to_wav(np.zeros(0, dtype=np.float32), STT_RATE)
     log.info(
         "[audio] %s turn: isolation=%s (%s ms) vad=%s total=%.0f ms",
         route,

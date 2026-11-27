@@ -246,6 +246,13 @@ def _mute(samples: np.ndarray, pieces: list[Piece]) -> np.ndarray:
     return out
 
 
+def _touch(call_id: str, known: Voiceprint) -> None:
+    with _store_lock:
+        known.updated = time.time()
+        if call_id in _prints:
+            _prints.move_to_end(call_id)
+
+
 def _decide(call_id: str, samples: np.ndarray) -> tuple[np.ndarray | None, SpeakerDecision]:
     """The utterance with other voices muted (None: unchanged), and what was decided."""
     limit = threshold()
@@ -286,6 +293,17 @@ def _decide(call_id: str, samples: np.ndarray) -> tuple[np.ndarray | None, Speak
     scores: dict[int, float] = {}
     for i in judged:
         scores[i] = float(embed(_cut(samples, segs[i])) @ known.vector)
+    if not judged and sum(lengths) >= VERIFY_MIN_SPEECH_MS:
+        # Only short pieces ("yaxshi", "yoki"): judged together, and muted only when clearly someone
+        # else (a short clip scores noisier, as for an interruption).
+        whole = float(embed(np.concatenate([_cut(samples, s) for s in segs])) @ known.vector)
+        keep = whole >= limit - VERIFY_MARGIN
+        pieces = [Piece(s.start_ms, s.end_ms, whole, keep) for s in segs]
+        kept_ms = sum(lengths) if keep else 0.0
+        muted_ms = 0.0 if keep else sum(lengths)
+        callstate.change(lambda: _touch(call_id, known))
+        decision = SpeakerDecision("checked", kept_ms, muted_ms, pieces, limit)
+        return (None if keep else np.zeros(len(samples), dtype=np.float32)), decision
     for i, seg in enumerate(segs):
         if i in scores:
             pieces.append(Piece(seg.start_ms, seg.end_ms, scores[i], scores[i] >= limit))

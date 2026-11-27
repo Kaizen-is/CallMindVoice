@@ -79,6 +79,12 @@ flowchart TD
      0.40 it is muted; shorter pieces follow their nearest scored neighbour. If no piece is the
      caller, the phrase becomes silence, so STT hears nothing and no LLM turn starts.
    - Clear matches refresh the voiceprint slowly.
+   - A phrase of short pieces only ("yaxshi", "yoki") is scored as a whole (0.5 s of speech or
+     more) and muted only when clearly someone else (score below threshold - 0.10).
+   - Background level check (with isolation on): the first phrase sets the caller's voice level
+     after isolation. A later phrase whose voice is 15 dB or more below it
+     (`VOICE_ISOLATION_BACKGROUND_DB`) is the room, so STT hears nothing. Measured on short words
+     (0.4-1 s): background removed 26% → 73%, the caller's own short words 1 of 90 removed.
    - A prefetch (the phrase sent ahead at a pause) runs isolation and the speaker check in full but
      changes no call state: what it would learn (the voiceprint, a refresh, the isolation snapshot,
      the decision shown) is held (`app/audio/callstate.py`) and applied only when the turn uses

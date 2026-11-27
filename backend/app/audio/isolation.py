@@ -25,8 +25,9 @@ from collections import OrderedDict
 import numpy as np
 
 from app.audio import callstate, nearfield
-from app.audio.dsp import level_db, resample
+from app.audio.dsp import level_db, resample, speech_level_db
 from app.audio.types import StageResult
+from app.env import env
 
 log = logging.getLogger("callmind.audio.isolation")
 
@@ -34,10 +35,29 @@ RATE = nearfield.SR
 CALL_TTL_S = 30 * 60
 MAX_CALLS = 2000
 MIN_PRIME_SPEECH_DB = -50.0  # a first turn quieter than this teaches the model nothing
+# A phrase whose voice, after isolation, is this far below the caller's own voice in the call is
+# the room (a colleague further away, turned down but not to nothing), not the caller.
+BACKGROUND_BELOW_CALLER_DB = 15.0
 
 _calls: OrderedDict[str, tuple[nearfield.Snapshot, float]] = OrderedDict()
 _calls_lock = threading.Lock()
 _last: OrderedDict[str, dict] = OrderedDict()  # what isolation did on each call's last phrase
+_caller_db: dict[str, float] = {}  # the caller's voice level after isolation, from the first phrase
+
+
+def background_below_db() -> float | None:
+    """VOICE_ISOLATION_BACKGROUND_DB (default 15; 0 or off: never call a phrase background)."""
+    raw = env("VOICE_ISOLATION_BACKGROUND_DB", str(BACKGROUND_BELOW_CALLER_DB)).strip().lower()
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def is_background(stage: StageResult) -> bool:
+    limit = background_below_db()
+    return limit is not None and stage.below_caller_db is not None and stage.below_caller_db >= limit
 
 
 def describe() -> dict:
@@ -67,28 +87,33 @@ def _start_for(call_id: str | None) -> nearfield.Snapshot | None:
         return hit[0]
 
 
-def _remember(call_id: str, snap: nearfield.Snapshot) -> None:
+def _remember(call_id: str, snap: nearfield.Snapshot, voice_db: float) -> None:
     now = time.time()
     with _calls_lock:
         if call_id in _calls:
             return
         _calls[call_id] = (snap, now)
+        _caller_db[call_id] = voice_db
         for cid in [c for c, (_, at) in _calls.items() if now - at > CALL_TTL_S]:
             _calls.pop(cid, None)
+            _caller_db.pop(cid, None)
         while len(_calls) > MAX_CALLS:
-            _calls.popitem(last=False)
+            cid, _ = _calls.popitem(last=False)
+            _caller_db.pop(cid, None)
 
 
 def forget(call_id: str) -> None:
     with _calls_lock:
         _calls.pop(call_id, None)
         _last.pop(call_id, None)
+        _caller_db.pop(call_id, None)
 
 
 def reset() -> None:
     with _calls_lock:
         _calls.clear()
         _last.clear()
+        _caller_db.clear()
 
 
 def note(call_id: str, stage: StageResult) -> None:
@@ -100,6 +125,8 @@ def note(call_id: str, stage: StageResult) -> None:
         "levelInDb": None if stage.level_in_db is None else round(stage.level_in_db, 1),
         "levelOutDb": None if stage.level_out_db is None else round(stage.level_out_db, 1),
         "continued": "call state: continued" in stage.notes,
+        "belowCallerDb": None if stage.below_caller_db is None else round(stage.below_caller_db, 1),
+        "background": is_background(stage),
         "error": stage.error,
     }
 
@@ -144,9 +171,16 @@ def isolate_sync(
         x = samples if sample_rate == RATE else resample(samples, sample_rate, RATE)
         start = _start_for(call_id)
         out, end = nearfield.clean(x, model=model, post=post, start=start)
+        voice_db = speech_level_db(out, RATE)
         if call_id and start is None and level_db(x) > MIN_PRIME_SPEECH_DB:
             # Held during a prefetch (app/audio/callstate.py): only the phrase the turn uses primes.
-            callstate.change(lambda: _remember(call_id, end))
+            callstate.change(lambda: _remember(call_id, end, voice_db))
+        elif call_id and start is not None:
+            with _calls_lock:
+                caller_db = _caller_db.get(call_id)
+            if caller_db is not None:
+                stage.below_caller_db = max(0.0, caller_db - voice_db)
+                stage.notes.append(f"voice {voice_db:.0f} dB, caller {caller_db:.0f} dB")
         stage.status = "ran"
         stage.sample_rate_out = RATE
         stage.level_out_db = level_db(out)

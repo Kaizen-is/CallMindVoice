@@ -43,6 +43,7 @@ class StageResult:
     error: str = ""
     notes: list[str] = field(default_factory=list)
     clip: str = ""  # temporary token of this stage's output audio, when it was kept
+    below_caller_db: float | None = None  # voice isolation in a call: how far below the caller's voice
 
     def as_json(self) -> dict:
         return {

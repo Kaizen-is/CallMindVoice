@@ -72,7 +72,9 @@ function isolationText(on: boolean | null, last: IsolationReport | null): string
   if (!last) return 'on · waiting for a phrase';
   if (last.status !== 'ran') return `${last.status}${last.error ? `: ${last.error}` : ''} (original audio used)`;
   const db = (v: number | null) => (v === null ? '?' : v.toFixed(0));
-  return `ran ${last.ms} ms · ${last.continued ? 'call state' : 'first phrase'} · ${db(last.levelInDb)} → ${db(last.levelOutDb)} dB`;
+  const below = last.belowCallerDb == null ? '' : ` · ${last.belowCallerDb.toFixed(0)} dB below caller`;
+  const verdict = last.background ? ' · background, ignored' : '';
+  return `ran ${last.ms} ms · ${last.continued ? 'call state' : 'first phrase'} · ${db(last.levelInDb)} → ${db(last.levelOutDb)} dB${below}${verdict}`;
 }
 
 export function VoiceDebugPanel({

@@ -229,6 +229,30 @@ def test_a_call_remembers_its_caller_for_later_turns() -> None:
     assert not iso.primed("c1")
 
 
+def test_short_background_words_are_nothing_heard_but_the_callers_are_kept(monkeypatch) -> None:  # noqa: ANN001
+    # Nobody talks to the agent; a colleague across the room says "yaxshi". Isolation turns it down
+    # but not to nothing; far below the caller's own voice in the call, it reaches STT as silence.
+    _nearfield()
+    monkeypatch.setenv("VOICE_ISOLATION_BROWSER", "1")
+    pad = silence(300)
+    caller = _at(_person("03"), 0.06)
+    colleague = _at(_room(_person("08")), 0.06)
+    asyncio.run(prepare_for_stt(to_wav(np.concatenate([pad, caller, pad]), RATE), "browser", "c2"))
+    word = colleague[int(RATE * 1.5) : int(RATE * 2.2)]
+    out, _ = decode_wav(asyncio.run(prepare_for_stt(to_wav(np.concatenate([pad, word, pad]), RATE), "browser", "c2")))
+    assert len(out) == 0
+    report = iso.last_turn("c2")
+    assert report["background"] and report["belowCallerDb"] >= 15
+    # The caller's own short word, a little softer than before, is kept.
+    own = caller[int(RATE * 1.5) : int(RATE * 2.2)] * 0.5
+    out, _ = decode_wav(asyncio.run(prepare_for_stt(to_wav(np.concatenate([pad, own, pad]), RATE), "browser", "c2")))
+    assert len(out) > 0 and not iso.last_turn("c2")["background"]
+    monkeypatch.setenv("VOICE_ISOLATION_BACKGROUND_DB", "off")
+    out, _ = decode_wav(asyncio.run(prepare_for_stt(to_wav(np.concatenate([pad, word, pad]), RATE), "browser", "c2")))
+    assert len(out) > 0  # switched off: as before
+    iso.forget("c2")
+
+
 # ── profiles and the quality fixes ──────────────────────────────────
 
 

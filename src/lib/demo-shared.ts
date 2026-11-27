@@ -44,6 +44,10 @@ export interface IsolationReport {
   levelOutDb: number | null;
   /** Started from the model state learned on the call's first phrase. */
   continued: boolean;
+  /** How far the phrase's voice was below the caller's own (null: first phrase). */
+  belowCallerDb?: number | null;
+  /** Far quieter than the caller: the room, so STT heard nothing. */
+  background?: boolean;
   error: string | null;
 }
 
