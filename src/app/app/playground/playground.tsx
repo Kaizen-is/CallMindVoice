@@ -348,6 +348,18 @@ export function Playground({
   const [isolation, setIsolation] = useState<IsolationReport | null>(null);
   /** The server learned this call's caller (it forgets them at hang-up): interruptions can be checked. */
   const [voiceprintReady, setVoiceprintReady] = useState(false);
+  /** One piece of the phrase being spoken, to the server that isolates it as it comes (204: taken). */
+  const postPhrasePiece = async (seq: number, offset: number, pcm: Blob): Promise<boolean> => {
+    const id = callIdRef.current;
+    if (!id) return false;
+    const form = new FormData();
+    form.append('callId', id);
+    form.append('seq', String(seq));
+    form.append('offset', String(offset));
+    form.append('audio', pcm, 'piece.pcm');
+    const res = await fetch(callApi('/playground/listen'), { method: 'POST', body: form }).catch(() => null);
+    return res?.status === 204;
+  };
   const verifyInterruption = async (wav: Blob): Promise<BargeInVerdict> => {
     const form = new FormData();
     form.append('audio', wav, 'interruption.wav');
@@ -392,6 +404,9 @@ export function Playground({
     getPlaybackLevel: () => outRef.current?.rms() ?? 0,
     onListeningQuiet: () => liveQuietResetRef.current(),
     onDebug: voiceDebugLog.onDebug,
+    // With voice isolation on, each phrase is isolated on the server while it is spoken.
+    streamPhrases: isolationOn === true,
+    postPhrasePiece: postPhrasePiece,
   });
 
   // With the local streaming model picked, words appear while the caller is
@@ -723,8 +738,13 @@ export function Playground({
   /* ── the voice call (see the note at `outRef`) ─────────────────── */
 
   /** The fields every call request carries: who, which language, which engines and voice. */
-  const callForm = (wav: Blob, streamedText = '') => {
+  const callForm = (wav: Blob, streamedText = '', phrase?: { seq: number; samples: number }) => {
     const form = new FormData();
+    // The phrase as streamed while spoken: the server has already isolated it.
+    if (phrase) {
+      form.append('phraseSeq', String(phrase.seq));
+      form.append('phraseSamples', String(phrase.samples));
+    }
     // A streaming model already has the words: send them. The audio always goes too, so a server
     // that removes other people's voices (voice isolation, speaker check) can use it instead.
     if (streamedText) form.append('text', streamedText);
@@ -897,13 +917,15 @@ export function Playground({
   const liveFinishMs = finishWaitMs(sttEngine);
 
   /** The caller paused: send the phrase ahead so it is already being transcribed. */
-  callPrefetchRef.current = ({ wav, durationSec, rms }) => {
+  callPrefetchRef.current = ({ wav, durationSec, rms, phrase }) => {
     if (streamingStt()) return; // nothing to prefetch: the transcript is already live
     if (callPhaseRef.current !== 'live' || !callIdRef.current || durationSec < 0.3 || rms < 0.0015 || wav.size <= 44) return;
-    void fetch(callApi('/playground/turn?prefetch=1'), { method: 'POST', body: callForm(wav) }).catch(() => {});
+    void fetch(callApi('/playground/turn?prefetch=1'), { method: 'POST', body: callForm(wav, '', phrase) }).catch(
+      () => {},
+    );
   };
 
-  callUtteranceRef.current = async ({ wav, durationSec, rms }, timing) => {
+  callUtteranceRef.current = async ({ wav, durationSec, rms, phrase }, timing) => {
     // A cough, a click, or a phrase while the line is still connecting.
     if (callPhaseRef.current !== 'live' || !callIdRef.current || durationSec < 0.3 || rms < 0.0015 || wav.size <= 44) {
       if (callPhaseRef.current === 'live') resumeListening();
@@ -933,7 +955,7 @@ export function Playground({
       try {
         res = await fetch(callApi('/playground/turn'), {
           method: 'POST',
-          body: callForm(wav, streamedText),
+          body: callForm(wav, streamedText, phrase),
           signal: controller.signal,
         });
       } catch {

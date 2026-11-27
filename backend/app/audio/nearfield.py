@@ -235,6 +235,19 @@ class NearfieldStream:
     def snapshot(self) -> Snapshot:
         return Snapshot(self._state.copy(), copy.deepcopy(self._post))
 
+    def fork(self) -> NearfieldStream:
+        """
+        An independent copy, buffers included: flush it to read the rest of what came in so far
+        while this stream goes on (a live phrase read at a pause, then continued).
+        """
+        twin = copy.copy(self)
+        twin._state = self._state.copy()
+        twin._buf = self._buf.copy()
+        twin._hist = [h.copy() for h in self._hist]
+        twin._ola = self._ola.copy()
+        twin._post = copy.deepcopy(self._post)
+        return twin
+
     def _run(self) -> np.ndarray:
         n = (len(self._buf) - N_FFT) // HOP + 1 if len(self._buf) >= N_FFT else 0
         if n == 0:

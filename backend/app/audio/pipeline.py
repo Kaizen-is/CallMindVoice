@@ -37,7 +37,7 @@ import numpy as np
 
 from app.audio import enhancement as enh
 from app.audio import isolation as iso
-from app.audio import nearfield, speaker
+from app.audio import live_isolation, nearfield, speaker
 from app.audio.dsp import conservative_gain, highpass, level_db, resample, to_wav, trim_edges
 from app.audio.types import AudioProcessingResult, StageResult, VadResult
 from app.audio.vad import VADS, VadSettings
@@ -427,6 +427,44 @@ async def prepare_for_stt(wav: bytes, route: str, call_id: str | None = None) ->
     if result.vad is not None and not result.vad.segments:
         return to_wav(np.zeros(0, dtype=np.float32), result.sample_rate)  # no speech: STT hears silence
     return to_wav(result.samples, result.sample_rate)
+
+
+async def prepare_streamed(wav: bytes, route: str, call_id: str, seq: int, samples: int) -> bytes:
+    """
+    `prepare_live` for a phrase the browser streamed while the caller spoke (app/audio/live_isolation.py):
+    isolation has already run piece by piece, so only its last ~50 ms, the background check, the
+    server VAD (if on) and the speaker check remain. Anything wrong with the stream: the uploaded
+    `wav` goes through `prepare_live` as before.
+    """
+    opts = live_options(route)
+    if not opts or not opts.voice_isolation:
+        return await prepare_live(wav, route, call_id)
+    try:
+        got = await live_isolation.take(call_id, seq, samples)
+    except Exception as err:  # noqa: BLE001
+        log.warning("[audio] %s turn: streamed phrase unusable: %s", route, err)
+        got = None
+    if got is None:
+        return await prepare_live(wav, route, call_id)
+    try:
+        out, stage = got
+        iso.note(call_id, stage)
+        if iso.is_background(stage):
+            log.info("[audio] %s turn: background (%.0f dB below the caller)", route, stage.below_caller_db)
+            return to_wav(np.zeros(0, dtype=np.float32), STT_RATE)
+        if opts.vad in ("energy", "silero"):
+            rest = await run_pipeline(out, STT_RATE, replace(opts, profile="minimal", voice_isolation=False))
+            if rest.vad is not None and not rest.vad.segments:
+                return to_wav(np.zeros(0, dtype=np.float32), STT_RATE)
+            out = rest.samples
+        clean = to_wav(out, STT_RATE)
+        if speaker.enabled_for(route):
+            clean, _ = await asyncio.to_thread(speaker.check, call_id, clean)
+        log.info("[audio] %s turn: isolated while spoken (%.0f ms waited at the end)", route, stage.ms)
+        return clean
+    except Exception as err:  # noqa: BLE001
+        log.warning("[audio] %s turn: streamed phrase failed, the uploaded audio used: %s", route, err)
+        return await prepare_live(wav, route, call_id)
 
 
 async def prepare_live(wav: bytes, route: str, call_id: str | None = None) -> bytes:

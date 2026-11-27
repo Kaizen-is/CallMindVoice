@@ -74,7 +74,8 @@ function isolationText(on: boolean | null, last: IsolationReport | null): string
   const db = (v: number | null) => (v === null ? '?' : v.toFixed(0));
   const below = last.belowCallerDb == null ? '' : ` · ${last.belowCallerDb.toFixed(0)} dB below caller`;
   const verdict = last.background ? ' · background, ignored' : '';
-  return `ran ${last.ms} ms · ${last.continued ? 'call state' : 'first phrase'} · ${db(last.levelInDb)} → ${db(last.levelOutDb)} dB${below}${verdict}`;
+  const how = last.streamed ? `ran while spoken (+${last.ms} ms)` : `ran ${last.ms} ms after`;
+  return `${how} · ${last.continued ? 'call state' : 'first phrase'} · ${db(last.levelInDb)} → ${db(last.levelOutDb)} dB${below}${verdict}`;
 }
 
 export function VoiceDebugPanel({

@@ -42,7 +42,10 @@ BACKGROUND_BELOW_CALLER_DB = 15.0
 _calls: OrderedDict[str, tuple[nearfield.Snapshot, float]] = OrderedDict()
 _calls_lock = threading.Lock()
 _last: OrderedDict[str, dict] = OrderedDict()  # what isolation did on each call's last phrase
-_caller_db: dict[str, float] = {}  # the caller's voice level after isolation, from the first phrase
+# The caller's voice level after isolation, per call and per source: "clip" (the uploaded phrase,
+# which the browser levels up to 8x) and "stream" (the raw microphone, isolated while they speak)
+# are not comparable with each other.
+_caller_db: dict[tuple[str, str], float] = {}
 
 
 def background_below_db() -> float | None:
@@ -87,26 +90,69 @@ def _start_for(call_id: str | None) -> nearfield.Snapshot | None:
         return hit[0]
 
 
-def _remember(call_id: str, snap: nearfield.Snapshot, voice_db: float) -> None:
+def _drop_levels(call_id: str) -> None:
+    for key in [k for k in _caller_db if k[0] == call_id]:
+        _caller_db.pop(key, None)
+
+
+def _remember(call_id: str, snap: nearfield.Snapshot, voice_db: float, source: str = "clip") -> None:
     now = time.time()
     with _calls_lock:
         if call_id in _calls:
             return
         _calls[call_id] = (snap, now)
-        _caller_db[call_id] = voice_db
+        _caller_db[(call_id, source)] = voice_db
         for cid in [c for c, (_, at) in _calls.items() if now - at > CALL_TTL_S]:
             _calls.pop(cid, None)
-            _caller_db.pop(cid, None)
+            _drop_levels(cid)
         while len(_calls) > MAX_CALLS:
             cid, _ = _calls.popitem(last=False)
-            _caller_db.pop(cid, None)
+            _drop_levels(cid)
+
+
+def _set_level(call_id: str, source: str, voice_db: float) -> None:
+    with _calls_lock:
+        if call_id in _calls:
+            _caller_db.setdefault((call_id, source), voice_db)
+
+
+def call_state(
+    stage: StageResult,
+    call_id: str | None,
+    x: np.ndarray,
+    out: np.ndarray,
+    start: nearfield.Snapshot | None,
+    end: nearfield.Snapshot,
+    source: str = "clip",
+) -> None:
+    """
+    After a call's phrase was isolated: the first phrase primes the call (model state and the
+    caller's voice level); a later one is measured against that level (`below_caller_db`). Changes
+    are held during a prefetch (app/audio/callstate.py): only the phrase the turn uses counts.
+    """
+    if not call_id:
+        return
+    voice_db = speech_level_db(out, RATE)
+    if start is None:
+        if level_db(x) > MIN_PRIME_SPEECH_DB:
+            callstate.change(lambda: _remember(call_id, end, voice_db, source))
+    else:
+        with _calls_lock:
+            caller_db = _caller_db.get((call_id, source))
+        if caller_db is None:
+            # Primed from the other source: this phrase sets this source's level.
+            callstate.change(lambda: _set_level(call_id, source, voice_db))
+        else:
+            stage.below_caller_db = max(0.0, caller_db - voice_db)
+            stage.notes.append(f"voice {voice_db:.0f} dB, caller {caller_db:.0f} dB")
+    stage.notes.append("call state: continued" if start is not None else "call state: first turn")
 
 
 def forget(call_id: str) -> None:
     with _calls_lock:
         _calls.pop(call_id, None)
         _last.pop(call_id, None)
-        _caller_db.pop(call_id, None)
+        _drop_levels(call_id)
 
 
 def reset() -> None:
@@ -125,6 +171,7 @@ def note(call_id: str, stage: StageResult) -> None:
         "levelInDb": None if stage.level_in_db is None else round(stage.level_in_db, 1),
         "levelOutDb": None if stage.level_out_db is None else round(stage.level_out_db, 1),
         "continued": "call state: continued" in stage.notes,
+        "streamed": any(n.startswith("streamed while spoken") for n in stage.notes),
         "belowCallerDb": None if stage.below_caller_db is None else round(stage.below_caller_db, 1),
         "background": is_background(stage),
         "error": stage.error,
@@ -171,16 +218,7 @@ def isolate_sync(
         x = samples if sample_rate == RATE else resample(samples, sample_rate, RATE)
         start = _start_for(call_id)
         out, end = nearfield.clean(x, model=model, post=post, start=start)
-        voice_db = speech_level_db(out, RATE)
-        if call_id and start is None and level_db(x) > MIN_PRIME_SPEECH_DB:
-            # Held during a prefetch (app/audio/callstate.py): only the phrase the turn uses primes.
-            callstate.change(lambda: _remember(call_id, end, voice_db))
-        elif call_id and start is not None:
-            with _calls_lock:
-                caller_db = _caller_db.get(call_id)
-            if caller_db is not None:
-                stage.below_caller_db = max(0.0, caller_db - voice_db)
-                stage.notes.append(f"voice {voice_db:.0f} dB, caller {caller_db:.0f} dB")
+        call_state(stage, call_id, x, out, start, end, "clip")
         stage.status = "ran"
         stage.sample_rate_out = RATE
         stage.level_out_db = level_db(out)
@@ -189,8 +227,6 @@ def isolate_sync(
             stage.notes.append(f"{sample_rate} → 16000 Hz (the model's rate; output stays 16 kHz)")
         elif sample_rate < RATE:
             stage.notes.append(f"{sample_rate} Hz input: no band above {sample_rate // 2} Hz to work with")
-        if call_id:
-            stage.notes.append("call state: continued" if start is not None else "call state: first turn")
         stage.ms = (time.perf_counter() - t) * 1000
         secs = len(x) / RATE
         if secs:

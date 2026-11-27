@@ -21,6 +21,7 @@ import {
   type VoiceDebugEvent,
 } from '@/lib/voice/turn-gate';
 import { NeuralVad, type NeuralVadSnapshot } from '@/lib/voice/neural-vad';
+import { PhraseStream, type PostPiece } from '@/lib/voice/phrase-stream';
 
 /**
  * This much quiet ends the caller's turn. It was 800 ms, which cut callers off when they paused
@@ -141,6 +142,12 @@ interface UseVoiceSessionOptions {
   onListeningQuiet?: () => void;
   /** Turn-gate decisions (state, accepted/rejected and why) for the live debug view. */
   onDebug?: (event: VoiceDebugEvent) => void;
+  /**
+   * Stream each phrase to the server while it is spoken (`postPhrasePiece` sends one piece), so
+   * voice isolation runs as the caller talks; the recording then carries `phrase` for the turn.
+   */
+  streamPhrases?: boolean;
+  postPhrasePiece?: PostPiece;
   /** Overrides of the gate (see turn-gate.ts); a ratio of 0 switches that check off. */
   gate?: Partial<GateConfig>;
 }
@@ -163,6 +170,8 @@ export function useVoiceSession({
   onListeningQuiet,
   onDebug,
   gate,
+  streamPhrases = false,
+  postPhrasePiece,
 }: UseVoiceSessionOptions) {
   const [voiceState, setVoiceState] = useState<VoiceState>('idle');
   const [level, setLevel] = useState(0);
@@ -231,6 +240,10 @@ export function useVoiceSession({
   const lastAiThresholdRef = useRef(0);
   const verifyBargeInRef = useRef(verifyBargeIn);
   const onBargeInPendingRef = useRef(onBargeInPending);
+  /** The phrase streamed to the server while spoken (null: not attached). */
+  const phraseRef = useRef<PhraseStream | null>(null);
+  const streamPhrasesRef = useRef(streamPhrases);
+  const postPhrasePieceRef = useRef(postPhrasePiece);
   /** The interruption being checked by the server (the agent is turned down meanwhile). */
   const pendingVerifyRef = useRef<{ id: number } | null>(null);
   const verifySeqRef = useRef(0);
@@ -239,7 +252,9 @@ export function useVoiceSession({
   useEffect(() => {
     verifyBargeInRef.current = verifyBargeIn;
     onBargeInPendingRef.current = onBargeInPending;
-  }, [verifyBargeIn, onBargeInPending]);
+    streamPhrasesRef.current = streamPhrases;
+    postPhrasePieceRef.current = postPhrasePiece;
+  }, [verifyBargeIn, onBargeInPending, streamPhrases, postPhrasePiece]);
 
   useEffect(() => {
     onUtteranceRef.current = onUtterance;
@@ -311,6 +326,7 @@ export function useVoiceSession({
     speculationRef.current = null;
     segmentRef.current += 1;
     speakerRef.current?.discardUtterance();
+    phraseRef.current?.cancel();
     const recording = recordingRef.current;
     recordingRef.current = null;
     recording?.cancel();
@@ -387,6 +403,10 @@ export function useVoiceSession({
       }
       if (pending === speculation) recording?.cancel();
       finalizedRef.current = pending;
+      // Streamed while spoken: the turn names it. The pause held: the speculation already does.
+      const endMark = phraseRef.current?.end() ?? null;
+      const final =
+        pending === speculation || !endMark ? pending : pending.then((r) => ({ ...r, phrase: endMark }));
       const timing: UtteranceTiming = {
         speechEndedAt: lastVoiceAtRef.current || performance.now(),
         finalizedAt: performance.now(),
@@ -409,7 +429,7 @@ export function useVoiceSession({
       voiceLog('processing');
 
       const generation = generationRef.current;
-      void pending
+      void final
         .then(async (result) => {
           if (!activeRef.current || generation !== generationRef.current) return;
           // Exactly one submission per finalized utterance, and only while it is the current turn.
@@ -455,7 +475,10 @@ export function useVoiceSession({
         /* the pause will finalize on the speculation alone */
       });
     partsRef.current = [...partsRef.current, recording.stopRaw()];
-    const speculation = Promise.all(partsRef.current).then(joinRecordings);
+    const mark = phraseRef.current?.mark() ?? null;
+    const speculation = Promise.all(partsRef.current)
+      .then(joinRecordings)
+      .then((r) => (mark ? { ...r, phrase: mark } : r));
     speculationRef.current = speculation;
     voiceLog('speech_paused', { turnId });
     void speculation
@@ -478,6 +501,7 @@ export function useVoiceSession({
       candidateSinceRef.current = now;
       candidateLastVoiceAtRef.current = now;
       const candidateTurn = ledgerRef.current.open();
+      if (streamPhrasesRef.current) phraseRef.current?.begin(now);
       void startRecording(streamRef.current)
         .then((recording) => {
           if (
@@ -759,6 +783,8 @@ export function useVoiceSession({
       clearCandidate();
       neuralRef.current?.detach();
       neuralRef.current = null;
+      phraseRef.current?.detach();
+      phraseRef.current = null;
       sourceRef.current?.disconnect();
       sourceRef.current = null;
       analyserRef.current = null;
@@ -854,6 +880,19 @@ export function useVoiceSession({
           }
           neuralRef.current = vad;
           voiceLog('neural_vad_ready');
+        });
+      }
+      if (postPhrasePieceRef.current) {
+        const post: PostPiece = (seq, offset, pcm) =>
+          postPhrasePieceRef.current?.(seq, offset, pcm) ?? Promise.resolve(false);
+        void PhraseStream.attach(context, source, post).then((phrase) => {
+          if (!phrase) return;
+          if (!activeRef.current || generation !== generationRef.current) {
+            phrase.detach();
+            return;
+          }
+          phraseRef.current = phrase;
+          voiceLog('phrase_stream_ready');
         });
       }
       return true;

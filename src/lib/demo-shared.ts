@@ -44,6 +44,8 @@ export interface IsolationReport {
   levelOutDb: number | null;
   /** Started from the model state learned on the call's first phrase. */
   continued: boolean;
+  /** Isolated while the caller spoke (the phrase was streamed); `ms` is then only the wait at its end. */
+  streamed?: boolean;
   /** How far the phrase's voice was below the caller's own (null: first phrase). */
   belowCallerDb?: number | null;
   /** Far quieter than the caller: the room, so STT heard nothing. */

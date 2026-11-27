@@ -22,7 +22,7 @@ from fastapi.responses import StreamingResponse
 
 from app import background
 from app.audio import callstate
-from app.audio.pipeline import prepare_live
+from app.audio.pipeline import prepare_live, prepare_streamed
 from app.catalog import VOICES
 from app.engine.conversation import agent_target
 from app.jscompat import JS_S, js_json, js_trim, js_trim_end, js_trim_start, utf16_len
@@ -464,8 +464,20 @@ def filler_for(agent: dict[str, Any], call_id: str, said: str, pick: VoicePick) 
 PREFETCH_TTL_S = 20.0
 
 
-def _audio_key(audio: bytes, lang: str, engine: str) -> str:
+Phrase = tuple[int, int]  # a phrase streamed while spoken: (its number in the call, samples that count)
+
+
+def _audio_key(audio: bytes, lang: str, engine: str, phrase: Phrase | None = None) -> str:
+    if phrase is not None:
+        # The same streamed phrase up to the same sample: the page sent the phrase of its pause.
+        return f"{engine}:{lang}:stream:{phrase[0]}:{phrase[1]}"
     return f"{engine}:{lang}:{hashlib.sha1(audio).hexdigest()}"
+
+
+async def _prepared(call_id: str, audio: bytes, phrase: Phrase | None) -> bytes:
+    if phrase is not None:
+        return await prepare_streamed(audio, "browser", call_id, phrase[0], phrase[1])
+    return await prepare_live(audio, "browser", call_id)
 
 
 def _quiet(task: asyncio.Task) -> None:
@@ -473,7 +485,14 @@ def _quiet(task: asyncio.Task) -> None:
         task.exception()  # a failure is retried by the turn itself
 
 
-def prefetch_heard(call_id: str, audio: bytes, lang: str, engine: str, words: list[str] | None = None) -> None:
+def prefetch_heard(
+    call_id: str,
+    audio: bytes,
+    lang: str,
+    engine: str,
+    words: list[str] | None = None,
+    phrase: Phrase | None = None,
+) -> None:
     """
     Start transcribing a phrase the page offered at an early pause (`words`: names and terms to
     expect). What voice isolation and the speaker check would learn from it is held back
@@ -483,7 +502,7 @@ def prefetch_heard(call_id: str, audio: bytes, lang: str, engine: str, words: li
 
     async def heard() -> tuple[Transcript, list[callstate.Change]]:
         with callstate.held() as changes:
-            prepared = await prepare_live(audio, "browser", call_id)
+            prepared = await _prepared(call_id, audio, phrase)
         transcript = await transcribe(prepared, language=lang, clean=True, engine=engine, vocabulary=words)
         return transcript, changes
 
@@ -492,17 +511,25 @@ def prefetch_heard(call_id: str, audio: bytes, lang: str, engine: str, words: li
         old["transcript"].cancel()  # superseded by a longer prefix
     task = asyncio.get_running_loop().create_task(heard())
     task.add_done_callback(_quiet)
-    _heard[call_id] = {"key": _audio_key(audio, lang, engine), "at": time.time(), "transcript": task}
+    _heard[call_id] = {"key": _audio_key(audio, lang, engine, phrase), "at": time.time(), "transcript": task}
     if len(_heard) > 500:
         stale = time.time() - PREFETCH_TTL_S
         for cid in [c for c, e in _heard.items() if e["at"] < stale]:
             del _heard[cid]
 
 
-async def heard_in(call_id: str, audio: bytes, lang: str, engine: str, words: list[str] | None = None) -> Transcript:
+async def heard_in(
+    call_id: str,
+    audio: bytes,
+    lang: str,
+    engine: str,
+    words: list[str] | None = None,
+    phrase: Phrase | None = None,
+) -> Transcript:
     """What the caller said: the prefetched transcript when it matches, else a fresh one."""
     entry = _heard.pop(call_id, None)
-    if entry and entry["key"] == _audio_key(audio, lang, engine) and time.time() - entry["at"] < PREFETCH_TTL_S:
+    key = _audio_key(audio, lang, engine, phrase)
+    if entry and entry["key"] == key and time.time() - entry["at"] < PREFETCH_TTL_S:
         try:
             transcript, changes = await entry["transcript"]
         except Exception:  # noqa: BLE001 - transcribe again below
@@ -513,5 +540,5 @@ async def heard_in(call_id: str, audio: bytes, lang: str, engine: str, words: li
     elif entry:
         entry["transcript"].cancel()  # another phrase: nothing of it is used
     return await transcribe(
-        await prepare_live(audio, "browser", call_id), language=lang, clean=True, engine=engine, vocabulary=words
+        await _prepared(call_id, audio, phrase), language=lang, clean=True, engine=engine, vocabulary=words
     )

@@ -21,7 +21,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.datastructures import UploadFile
 
-from app.audio import callstate, speaker
+from app.audio import callstate, live_isolation, speaker
 from app.audio import isolation as iso
 from app.audio.dsp import to_wav
 from app.audio.pipeline import live_options, voice_filter_on
@@ -60,7 +60,7 @@ from app.playground_voice import (
 from app.rag.text import detect_language
 from app.speech.numbers import uzbek_numbers_to_digits
 from app.speech.vocabulary import recognition_words
-from app.speech.wav import decode_wav
+from app.speech.wav import decode_wav, pcm16_to_float
 
 router = APIRouter(prefix="/playground")
 
@@ -70,6 +70,15 @@ MAX_AUDIO_BYTES = 1_400_000
 
 def _error(code: str, status: int) -> JSONResponse:
     return JSONResponse({"error": code}, status_code=status)
+
+
+def _phrase(form) -> tuple[int, int] | None:  # noqa: ANN001
+    """The streamed phrase a turn names (phraseSeq, phraseSamples), when it names one."""
+    try:
+        seq, samples = int(_string(form.get("phraseSeq"))), int(_string(form.get("phraseSamples")))
+    except ValueError:
+        return None
+    return (seq, samples) if seq >= 0 and samples > 0 else None
 
 
 def _string(value: object) -> str:
@@ -163,7 +172,7 @@ async def turn(request: Request, session: LoggedIn) -> Response:
     if prefetch:
         if not has_audio:
             return _error("bad_audio", 400)
-        prefetch_heard(call_id, wav, lang, stt, recognition_words(tenant_id, saved))
+        prefetch_heard(call_id, wav, lang, stt, recognition_words(tenant_id, saved), _phrase(form))
         return Response(status_code=202)
     pick = voice_pick(saved, form.get("ttsEngine"), form.get("voice"))
     agent = speaking_agent(saved, pick)
@@ -188,7 +197,7 @@ async def turn(request: Request, session: LoggedIn) -> Response:
                 heard = (
                     {"text": uzbek_numbers_to_digits(streamed), "engine": "local", "language": lang}
                     if streamed
-                    else await heard_in(call_id, wav, lang, stt, recognition_words(tenant_id, saved))
+                    else await heard_in(call_id, wav, lang, stt, recognition_words(tenant_id, saved), _phrase(form))
                 )
             except Exception as err:  # noqa: BLE001
                 # The recogniser failed (down, unreachable, bad key): say so plainly, so the page
@@ -330,6 +339,37 @@ async def _whose_voice(call_id: str, raw: bytes) -> speaker.Verdict:
     return verdict
 
 
+# A piece of a phrase streamed while the caller speaks: a quarter second of 16 kHz PCM is 8 KB.
+MAX_PIECE_BYTES = 64_000
+
+
+@router.post("/listen")
+async def listen(request: Request, session: LoggedIn) -> Response:
+    """
+    The caller is speaking: one piece of their phrase (16 kHz mono 16-bit PCM), isolated as it
+    arrives so the turn does not wait for it (app/audio/live_isolation.py). `seq` numbers the
+    phrase in the call, `offset` is the samples sent before this piece (0 starts the phrase).
+    204 when taken; otherwise 409 with why, and the turn then uses its uploaded WAV.
+    """
+    try:
+        form = await request.form()
+        seq, offset = int(_string(form.get("seq"))), int(_string(form.get("offset")))
+    except Exception:  # noqa: BLE001
+        return _error("bad_request", 400)
+    audio = form.get("audio")
+    call_id = _string(form.get("callId"))
+    if not isinstance(audio, UploadFile) or not 0 < (audio.size or 0) <= MAX_PIECE_BYTES or seq < 0 or offset < 0:
+        return _error("bad_audio", 400)
+    tenant_id = session.tenant["id"]
+    if offset == 0:  # the phrase starts: the call is checked once, later pieces must match it
+        owned = owned_playground_call(tenant_id, call_id)
+        if not owned or owned["ended_at"]:
+            return _error("ended", 410)
+    pcm = await audio.read()
+    problem = await live_isolation.feed(call_id, tenant_id, seq, offset, pcm16_to_float(pcm[: len(pcm) - len(pcm) % 2]))
+    return Response(status_code=204) if problem is None else _error(problem, 409)
+
+
 @router.post("/end")
 async def end(request: Request, session: LoggedIn) -> Response:
     """Hang up: end and bill the call once. The body is parsed by hand, as the unload beacon may garble it."""
@@ -344,4 +384,5 @@ async def end(request: Request, session: LoggedIn) -> Response:
         # What was learned about the caller's voice lives for this call only.
         speaker.forget(call_id)
         iso.forget(call_id)
+        live_isolation.forget(call_id)
     return Response(status_code=204)

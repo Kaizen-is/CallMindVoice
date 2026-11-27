@@ -71,6 +71,18 @@ flowchart TD
    of its first turn and starts later turns from it, so the model knows the caller is the near
    voice; a colleague across the room is turned down, and one talking alone is silenced. With the
    flag off the audio passes unchanged. `SERVER_VAD` can add trimming of the edges (off).
+   - **Isolated while spoken (27 Nov):** with isolation on (the call's first event says
+     `voiceIsolation: true`) the page also streams each phrase to `POST /api/playground/listen`
+     while the caller speaks: 16 kHz PCM from its own AudioWorklet (`pcm16k-capture.worklet.js`,
+     a real low-pass, not the VAD's boxcar), quarter-second pieces, from 300 ms before the phrase
+     starts (`src/lib/voice/phrase-stream.ts`). The server isolates each piece as it arrives
+     (`backend/app/audio/live_isolation.py`, same model and call state as a clip; the output is the
+     same to 1e-4). The turn (and the prefetch at a pause) names the phrase (`phraseSeq`,
+     `phraseSamples`), and `prepare_streamed` only computes the model's last ~50 ms. Measured on
+     the local API at real-time pace: isolation's wait after speech 860-1220 ms → 17-19 ms, the
+     phrase heard after 1.43 s → 0.30 s (median). Any lost piece, gap, or missing phrase: the
+     turn's uploaded WAV goes through `prepare_live` as before. The level reference of the
+     background check is kept per source (stream vs uploaded clip, which the browser levels up to 8x).
 5. **Speaker check** (`backend/app/audio/speaker.py`, when `SPEAKER_CHECK=browser`):
    - The phrase is split into speech pieces (server Silero, else the energy VAD).
    - **First turn of the call:** the longest piece defines the caller; pieces that agree are
@@ -112,6 +124,7 @@ Clips live in server memory for 15 minutes, owner only.
 | Speaker check | Per-call voiceprint from the first turn, other voices muted before STT | `backend/app/audio/speaker.py`, `models/speaker/` |
 | Preprocessing pipeline | Stages with honest status, flags for live use | `backend/app/audio/{pipeline,dsp,types,isolation,store}.py` |
 | Voice isolation (Nearfield, 26 Nov) | In process, CPU, call state from the first turn; replaced the Inworld sidecar (removed) | `backend/app/audio/{nearfield,isolation}.py`, `models/nearfield/` |
+| Isolated while spoken (27 Nov) | Phrases streamed to the server as spoken, isolated piece by piece | `live_isolation.py`, `/api/playground/listen`, `phrase-stream.ts`, `pcm16k-capture.worklet.js` |
 | Interruption check (26 Nov) | Agent turned down, interruption checked against the caller's voice | `speaker.verify`, `/api/playground/verify`, `use-voice-session.ts`, `voice-out.ts` |
 | Lab profiles (26 Nov) | Original / Minimal STT / Isolation / Enhancement / Combined, native-rate listening copies | `backend/app/routers/audio_lab.py`, `audio-lab.tsx` |
 | Audio Processing Lab | Waveforms, stages, metrics, before/after STT | `src/app/app/dev/stt/audio-lab.tsx`, `backend/app/routers/audio_lab.py` |
@@ -161,8 +174,9 @@ Clips live in server memory for 15 minutes, owner only.
 - Nearfield keeps the **nearest** voice. A voice that speaks before the caller in the first turn is
   let through until the caller starts. It made a steady fan-noise scene worse (27% → 39% word
   errors), so production should switch it on only after trying it with real office recordings.
-- It runs when the phrase is finished, adding ~0.15 s per second of speech (the prefetch hides
-  part of it). Streaming it while the caller speaks needs a streaming transport (not built).
+- It runs while the caller speaks (streamed phrases), so it adds ~20-40 ms after the phrase. It
+  still costs the same CPU (0.15-0.35 s per second of speech on one thread), and the page sends
+  four small requests a second while someone speaks. Interruption checks still send their clip.
 - DeepFilterNet3 (noise reduction) did not help Uzbek STT and is lab only.
 
 **Speech detection**
