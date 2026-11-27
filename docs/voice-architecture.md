@@ -129,6 +129,7 @@ Clips live in server memory for 15 minutes, owner only.
 | Lab profiles (26 Nov) | Original / Minimal STT / Isolation / Enhancement / Combined, native-rate listening copies | `backend/app/routers/audio_lab.py`, `audio-lab.tsx` |
 | Audio Processing Lab | Waveforms, stages, metrics, before/after STT | `src/app/app/dev/stt/audio-lab.tsx`, `backend/app/routers/audio_lab.py` |
 | Live debug view | `?voiceDebug=1` on the Playground | `src/components/console/voice-debug-panel.tsx` |
+| Lab call simulation (27 Nov) | A file played as a live call: first phrase learned, each later phrase through isolation from the call state, the background check and the speaker check; what the agent hears, per phrase | `backend/app/audio/simulation.py`, `/api/audio/simulate`, `call-simulation.tsx` |
 | Tests | Browser: 23 (`npm test`); backend: bridge turns, pipeline, speaker check, real Silero and real voices | `tests/web/`, `backend/tests/test_{audio_pipeline,speaker_check,bridge_turns}.py` |
 
 ## 4. Settings

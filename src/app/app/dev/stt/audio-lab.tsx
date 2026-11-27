@@ -8,6 +8,7 @@ import { Select, Switch, Textarea } from '@/components/ui/forms';
 import { IconChevronDown, IconChevronUp, IconDownload, IconPause, IconPlay, IconRefresh, IconZap } from '@/components/icons';
 import { cer, wer, wordDiff } from '@/lib/voice/text-metrics';
 import { peaks, spectrogram, wavSampleRate } from '@/lib/voice/waveform';
+import { CallSimulation } from './call-simulation';
 import { labText, type LabKey } from './lab-text';
 
 /*
@@ -1076,6 +1077,19 @@ export function AudioLab({
               {comparison && <ComparisonView c={comparison} reference={reference} tx={tx} isoProvider={iso} loc={loc} />}
             </div>
           </>
+        )}
+
+        {/* the checks that depend on a call: voice learned from the first phrase, background, speaker */}
+        {original && (
+          <CallSimulation
+            file={() => encodeWav(original.samples, original.rate)}
+            isolationModel={settings.isolationModel}
+            isolationPost={settings.isolationPost}
+            transcribe={transcribe}
+            modelName={modelName}
+            modelReady={modelReady}
+            tx={tx}
+          />
         )}
       </div>
     </Card>

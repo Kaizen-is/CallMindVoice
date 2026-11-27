@@ -510,3 +510,56 @@ def test_profiles_of_one_request_share_each_model_stage(monkeypatch) -> None:  #
     a, b = asyncio.run(both())
     assert len(calls) == 1  # computed once, used by both
     assert np.allclose(a.listen, x * 0.5) and b.stage("voice_isolation").status == "ran"
+
+
+def _call_file() -> np.ndarray:
+    """The caller, a colleague across the room, the caller again, a short colleague word."""
+    caller = _at(_person("03"), 0.06)
+    colleague = _at(_room(_person("08")), 0.06)
+    gap = np.zeros(int(RATE * 1.6), np.float32)
+    parts = [gap[: RATE // 2], caller, gap, colleague[: RATE * 3], gap, caller[RATE * 2 : RATE * 5], gap]
+    parts += [colleague[RATE * 4 : int(RATE * 4.7)], gap]
+    return np.concatenate(parts).astype(np.float32)
+
+
+def test_a_call_simulated_over_a_file_checks_each_phrase_as_a_call_would() -> None:
+    _nearfield()
+    from app.audio import simulation
+
+    x = _call_file()
+    sim = simulation.simulate(x, RATE)
+    outcomes = [p.outcome for p in sim.phrases]
+    assert outcomes[0] == "first" and outcomes[2] == "caller", outcomes
+    assert outcomes[1] == "background" and outcomes[3] == "background", outcomes  # the room, ignored
+    assert sim.phrases[2].isolation["belowCallerDb"] < 6 and sim.phrases[1].isolation["belowCallerDb"] >= 15
+    assert len(sim.heard) == len(x)
+    colleague = sim.phrases[1]
+    a = int(colleague.start_ms * RATE / 1000)
+    assert not np.any(sim.heard[a : a + len(colleague.raw)])  # nothing of it reaches STT
+    assert np.any(sim.heard[: int(sim.phrases[0].end_ms * RATE / 1000)])  # the caller does
+    # A first phrase chosen by hand: the colleague. The checks then protect them, as a real call would.
+    first = (sim.phrases[1].start_ms, sim.phrases[1].end_ms)
+    wrong = simulation.simulate(x, RATE, caller=first)
+    assert wrong.phrases[0].start_ms == first[0] and wrong.phrases[0].outcome == "first"
+
+
+def test_the_simulate_endpoint(api) -> None:  # noqa: ANN001
+    _nearfield()
+    x = _call_file()
+    res = api.post("/audio/simulate", files={"file": ("rec.wav", to_wav(x, RATE))}, data={"options": "{}"})
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["isolation"]["used"] and body["backgroundDb"] == 15.0
+    assert [p["outcome"] for p in body["phrases"]][:2] == ["first", "background"]
+    heard, rate = decode_wav(api.get(f"/audio/clip/{body['heard']['token']}").content)
+    assert rate == 16000 and abs(len(heard) - len(x)) <= 1
+    assert api.get(f"/audio/clip/{body['phrases'][0]['raw']}").status_code == 200
+    opts = json.dumps({"callerFromMs": 8000, "callerToMs": 11500})
+    picked = api.post("/audio/simulate", files={"file": ("rec.wav", to_wav(x, RATE))}, data={"options": opts}).json()
+    assert picked["phrases"][0]["startMs"] == 8000
+    bad = api.post(
+        "/audio/simulate",
+        files={"file": ("rec.wav", to_wav(x, RATE))},
+        data={"options": '{"callerFromMs": "x", "callerToMs": 2}'},
+    )
+    assert bad.status_code == 400

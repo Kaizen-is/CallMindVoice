@@ -24,7 +24,7 @@ from starlette.datastructures import UploadFile
 
 from app.audio import enhancement as enh
 from app.audio import isolation as iso
-from app.audio import store
+from app.audio import nearfield, simulation, store
 from app.audio.dsp import audio_stats, to_wav
 from app.audio.pipeline import MAX_LAB_SECONDS, PROFILES, PipelineOutput, ProcessingOptions, flag, run_pipeline
 from app.audio.vad import VADS
@@ -222,6 +222,68 @@ async def process(request: Request, session: LoggedIn) -> Response:
                 "totalMs": round(selected.total_ms, 1),
             },
             "options": opts.as_json(),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.post("/audio/simulate")
+async def simulate(request: Request, session: LoggedIn) -> Response:
+    """
+    A live call over the file (app/audio/simulation.py): one stretch is the caller's first phrase,
+    the rest is cut into phrases and checked as a call would check them. multipart {file: WAV at
+    its own rate, options: JSON {callerFromMs?, callerToMs?, isolationModel?, isolationPost?}}.
+    """
+    if not _lab_enabled():
+        return _error("lab_disabled", 404)
+    try:
+        form = await request.form()
+    except Exception:  # noqa: BLE001
+        return _error("bad_request", 400)
+    file = form.get("file")
+    if not isinstance(file, UploadFile):
+        return _error("no_audio", 400)
+    data = await file.read()
+    if len(data) > MAX_UPLOAD_BYTES:
+        return _error("too_large", 413)
+    try:
+        samples, rate = decode_wav(data)
+    except ValueError as err:
+        return _error(str(err), 415)
+    if not rate or len(samples) / rate > MAX_LAB_SECONDS:
+        return _error("too_long", 413)
+    raw_opts = form.get("options")
+    try:
+        o = json.loads(raw_opts) if isinstance(raw_opts, str) and raw_opts else {}
+        a, b = o.get("callerFromMs"), o.get("callerToMs")
+        caller = (float(a), float(b)) if a is not None and b is not None and float(b) > float(a) else None
+    except (ValueError, TypeError):
+        return _error("bad_options", 400)
+    model = o.get("isolationModel") if o.get("isolationModel") in nearfield.LOOKAHEAD else nearfield.DEFAULT_MODEL
+    post = o.get("isolationPost") if o.get("isolationPost") in nearfield.POSTS else nearfield.DEFAULT_POST
+
+    sim = await asyncio.to_thread(simulation.simulate, samples, rate, caller, model, post)
+    owner = _owner(session)
+    rate16 = simulation.RATE
+    return JSONResponse(
+        {
+            "isolation": {"used": sim.isolation_used, "model": f"nearfield-v2.3-{model}", "post": post},
+            "speakerCheck": {"used": sim.speaker_used},
+            "backgroundDb": iso.background_below_db(),
+            "phrases": [
+                {
+                    "startMs": round(p.start_ms),
+                    "endMs": round(p.end_ms),
+                    "outcome": p.outcome,
+                    "isolation": p.isolation,
+                    "speaker": p.speaker,
+                    "raw": store.put(owner, to_wav(p.raw, rate16)),
+                    "heard": store.put(owner, to_wav(p.heard, rate16)),
+                }
+                for p in sim.phrases
+            ],
+            "heard": {"token": store.put(owner, to_wav(sim.heard, rate16)), **audio_stats(sim.heard, rate16)},
+            "totalMs": round(sim.total_ms),
         },
         headers={"Cache-Control": "no-store"},
     )
