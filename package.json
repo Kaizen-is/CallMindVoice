@@ -6,7 +6,6 @@
   "scripts": {
     "predev": "node scripts/copy-voice-assets.mjs",
     "dev": "next dev --webpack -p 3000",
-    "dev:https": "next dev --webpack -p 3000 --experimental-https --experimental-https-key .certs/dev.key --experimental-https-cert .certs/dev.crt",
     "predev:turbo": "node scripts/copy-voice-assets.mjs",
     "dev:turbo": "next dev -p 3000",
     "prebuild": "node scripts/copy-voice-assets.mjs",
