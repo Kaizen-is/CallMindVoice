@@ -284,6 +284,28 @@ database; `CALLMIND_DOTENV=0`). With the API running locally, the site's
 `/api/core/*` reaches it through the same rewrite (`CORE_API_URL`, default
 `http://127.0.0.1:8100`).
 
+**From phones and other PCs on the office network (microphone included).** Browsers allow
+the microphone only on `https://` or `localhost`, so the dev site serves HTTPS:
+
+1. Once per PC: `backend\.venv\Scripts\python.exe backend	ools\dev_https_cert.py`. It makes a
+   certificate authority for this PC (`.certs/`, git-ignored, keep it there; name-constrained to
+   localhost and private addresses, so it cannot vouch for real websites) and a site certificate
+   for localhost and this PC's LAN addresses. Run it again when the address changes (the
+   authority stays, devices keep trusting it).
+2. `npm run dev:https` (the `site` entry in `.claude/launch.json` does this; `site-http` is the
+   plain one). Both use port 3000.
+3. `.env`: `ALLOWED_DEV_ORIGINS=10.10.50.23,<this PC's LAN address>` (Next.js serves its dev
+   scripts only to known origins).
+4. Windows Firewall, in an administrator PowerShell, once:
+   `New-NetFirewallRule -DisplayName "CallMind dev (port 3000, LAN only)" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3000 -RemoteAddress LocalSubnet -Profile Domain`
+5. On each device open `https://<address>:3000`. Either accept the certificate warning once, or
+   install the authority for no warning: download `https://<address>:3000/dev-ca.crt`, then
+   Android: Settings → Security → Encryption & credentials → Install a certificate → CA
+   certificate; iPhone: install the downloaded profile (Settings → Profile Downloaded), then
+   Settings → General → About → Certificate Trust Settings → turn it on; Windows: double-click →
+   Install Certificate → Current User → "Trusted Root Certification Authorities".
+   (curl on Windows also needs `--ssl-no-revoke`: the authority has no revocation list.)
+
 ## 8. Recent commits (all on `develop`, pushed)
 
 | Commit | What | In production |

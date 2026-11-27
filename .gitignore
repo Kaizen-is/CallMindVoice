@@ -25,3 +25,6 @@ backend/.venv/
 # Golden generators: compiled TypeScript
 backend/tools/golden/out/
 
+# Dev HTTPS on the office network (backend/tools/dev_https_cert.py): keys stay on this PC
+.certs/
+public/dev-ca.crt
