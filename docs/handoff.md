@@ -287,7 +287,7 @@ database; `CALLMIND_DOTENV=0`). With the API running locally, the site's
 **From phones and other PCs on the office network (microphone included).** Browsers allow
 the microphone only on `https://` or `localhost`, so the dev site serves HTTPS:
 
-1. Once per PC: `backend\.venv\Scripts\python.exe backend	ools\dev_https_cert.py`. It makes a
+1. Once per PC: `backend\.venv\Scripts\python.exe backend\tools\dev_https_cert.py`. It makes a
    certificate authority for this PC (`.certs/`, git-ignored, keep it there; name-constrained to
    localhost and private addresses, so it cannot vouch for real websites) and a site certificate
    for localhost and this PC's LAN addresses. Run it again when the address changes (the
