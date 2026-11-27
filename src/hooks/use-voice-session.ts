@@ -14,7 +14,6 @@ import {
   DEFAULT_GATE,
   phaseOf,
   SpeakerLevel,
-  speechLikeness,
   TurnLedger,
   type GateConfig,
   type RejectReason,
@@ -57,7 +56,20 @@ registerProcessor('pre-roll-tap', PreRollTap);
 `;
 export const MIN_SPEECH_MS = 250;
 export const MAX_UTTERANCE_MS = 30_000;
-export const BARGE_IN_SPEECH_MS = 320;
+/**
+ * Talking over the agent: this much of the caller's sound, with breaks between words of up to
+ * BARGE_IN_GAP_MS, stops it. 320 ms with 120 ms breaks never stopped it on "stop, stop" (each word
+ * has ~250 ms of loud sound and a longer break between them); replayed through this detector on
+ * 27 Nov 2026, 250 ms / 400 ms stops it on "stop!", "stop, stop" and a sentence, not on coughs.
+ */
+export const BARGE_IN_SPEECH_MS = 250;
+const BARGE_IN_GAP_MS = 400;
+/*
+ * Voice-likeness (turn-gate.ts speechLikeness) does not decide anything here. Measured on 27 Nov
+ * 2026 on a real browser recording and 16 voices, only 7–91% of the loud frames of real speech
+ * passed it (26% for the real recording: a voice's fundamental lies below its 250 Hz band). Asked of
+ * every frame, it cut phrases into pieces, stopped them from starting and made barge-in impossible.
+ */
 
 const CALIBRATION_MS = 300;
 const BARGE_IN_CALIBRATION_MS = 400;
@@ -630,12 +642,6 @@ export function useVoiceSession({
     const now = performance.now();
     const frameMs = lastFrameAtRef.current ? Math.min(100, Math.max(0, now - lastFrameAtRef.current)) : 16;
     lastFrameAtRef.current = now;
-    /** Voice-like (harmonic, in the voice band)? Measured only when a decision needs it. */
-    const speechLike = () => {
-      const spectrum = new Float32Array(analyser.frequencyBinCount);
-      analyser.getFloatFrequencyData(spectrum);
-      return speechLikeness(spectrum, analyser.context.sampleRate, gateRef.current).speechLike;
-    };
     // The neural VAD, when its probabilities are fresh; otherwise the energy rules decide alone.
     const neural = neuralRef.current?.live ? neuralRef.current : null;
 
@@ -676,14 +682,10 @@ export function useVoiceSession({
         if (rms >= threshold && !loudEnough) debug('rejected', { reason: 'first_phrase_bar', level: rms });
         // Loud enough to be speech, but far quieter than the caller's own voice: someone else.
         const primary = loudEnough && speaker.allowsStart(rms);
-        // And shaped like a voice: a car, wind or a fan is loud but has no voice-band structure, and
-        // must not start a phrase (Q7, 26 Nov 2026: background noise kept opening "listening").
-        const voiceLike = primary && speechLike();
         if (loudEnough && !primary) debug('rejected', { reason: 'below_primary_level', level: rms });
-        else if (primary && !voiceLike) debug('rejected', { reason: 'not_speech_like', level: rms });
         // After loud non-speech was rejected, a new candidate needs the model to hear speech first.
         const coolingDown = !!neural && now < notSpeechUntilRef.current && !neural.speech.isSpeech;
-        if (voiceLike && !coolingDown) {
+        if (primary && !coolingDown) {
           quietSinceRef.current = now;
           if (!candidateSinceRef.current) {
             // The recorder starts on the first loud frame, so the word's onset is kept.
@@ -714,9 +716,10 @@ export function useVoiceSession({
           clearCandidate();
           debug('rejected', { reason: neural && !heardSpeech ? 'not_speech' : 'too_short', level: rms });
         } else {
-          // The room's level, kept up to date: quiet moments, and loud sound that is not a voice
-          // (a car going by, wind), so a steady noise raises the bar instead of opening a phrase.
-          if (!inTail && (!loudEnough || !voiceLike)) {
+          // The room's level, from quiet moments only: louder sound fed in here (the caller's own
+          // words, as Q7 did) raises the bar until the caller is no longer heard.
+          // (Below the usual bar, not the guarded start's higher one: a quiet caller is not room noise.)
+          if (!inTail && rms < threshold) {
             noiseFloorRef.current = noiseFloorRef.current * 0.98 + Math.min(rms, 0.04) * 0.02;
           }
           if (!candidateSinceRef.current && now - quietSinceRef.current >= QUIET_NOTICE_MS) {
@@ -746,16 +749,15 @@ export function useVoiceSession({
           predictedEcho * ECHO_MARGIN,
         );
         lastAiThresholdRef.current = threshold;
-        // An interruption must be loud enough, clearly the caller (not a quieter voice in the
-        // room) and shaped like a voice (not a click or thump): amplitude alone is not proof.
+        // An interruption must be loud enough and clearly the caller (not a quieter voice in the
+        // room); a click or thump is too short to add up to BARGE_IN_SPEECH_MS.
         const loudEnough = bargeInAllowedRef.current && rms >= threshold;
         const primary = loudEnough && speaker.allowsBargeIn(rms);
-        // Speech by the neural VAD when it runs, else by the spectrum's shape.
-        const voiceLike = primary && (neural ? neural.speech.isSpeech : speechLike());
+        // Speech by the neural VAD when it runs; without it, loud sound at the caller's level counts
+        // (a click or thump is too short to add up to BARGE_IN_SPEECH_MS).
+        const voiceLike = primary && (neural ? neural.speech.isSpeech : true);
         if (loudEnough && !primary) debug('rejected', { reason: 'below_primary_level', level: rms });
-        else if (primary && !voiceLike) {
-          debug('rejected', { reason: neural ? 'not_speech' : 'not_speech_like', level: rms });
-        }
+        else if (primary && !voiceLike) debug('rejected', { reason: 'not_speech', level: rms });
         if (!bargeInAllowedRef.current) {
           // The browser's own voice: no echo reference and no cancellation, so no interruptions.
         } else if (primary && !speaker.interruptionsOpen()) {
@@ -788,7 +790,7 @@ export function useVoiceSession({
           }
         } else if (pendingVerifyRef.current) {
           // Being checked: a short word ("stop") followed by quiet is still an interruption.
-        } else if (candidateSinceRef.current && now - candidateLastVoiceAtRef.current > 120) {
+        } else if (candidateSinceRef.current && now - candidateLastVoiceAtRef.current > BARGE_IN_GAP_MS) {
           clearCandidate();
         } else if (!candidateSinceRef.current) {
           const trackingCap = Math.max(0.012, noiseFloorRef.current * 2);
@@ -802,9 +804,7 @@ export function useVoiceSession({
       if (rms >= threshold) speaker.observeFrame(rms);
       // Still speaking? With the neural VAD: the model hears speech (typing or a fan in the pause no
       // longer holds the turn open); without it: energy above the release threshold.
-      // Without it, the energy must also be shaped like a voice: not the wind or a car carrying on
-      // after the caller stopped.
-      const heard = neural ? neural.speech.isSpeech : rms >= threshold * RELEASE_RATIO && speechLike();
+      const heard = neural ? neural.speech.isSpeech : rms >= threshold * RELEASE_RATIO;
       // Going on after a pause must sound like the caller, not a quieter voice in the room:
       // otherwise background talk in the end-of-phrase silence is glued onto their phrase.
       if (heard && speaker.allowsContinue(rms)) {
