@@ -2,10 +2,9 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  VOICE_MIC_CONSTRAINTS,
   joinRecordings,
-  preRollPiece,
   startRecording,
+  VOICE_MIC_CONSTRAINTS,
   type RawAudio,
   type Recording,
   type RecordingResult,
@@ -14,13 +13,13 @@ import {
   DEFAULT_GATE,
   phaseOf,
   SpeakerLevel,
+  speechLikeness,
   TurnLedger,
   type GateConfig,
   type RejectReason,
   type TurnPhase,
   type VoiceDebugEvent,
 } from '@/lib/voice/turn-gate';
-import { PreRoll } from '@/lib/voice/preroll';
 
 /**
  * This much quiet ends the caller's turn. It was 800 ms, which cut callers off when they paused
@@ -35,39 +34,9 @@ export const SILENCE_TIMEOUT_MS = 1100;
  * is recorded on and joined, so nothing is cut off.
  */
 export const EARLY_SILENCE_MS = 350;
-/** How much sound before a phrase was detected goes in front of its recording (Q10). */
-const PRE_ROLL_MS = 400;
-/** Posts the mic's samples from the audio thread in ~21 ms frames (at 48 kHz) for the pre-roll. */
-const PRE_ROLL_WORKLET = `
-class PreRollTap extends AudioWorkletProcessor {
-  constructor() { super(); this.buf = new Float32Array(1024); this.n = 0; }
-  process(inputs) {
-    const ch = inputs[0] && inputs[0][0];
-    if (ch) for (let i = 0; i < ch.length; i++) {
-      this.buf[this.n++] = ch[i];
-      if (this.n === this.buf.length) { this.port.postMessage(this.buf.slice()); this.n = 0; }
-    }
-    return true;
-  }
-}
-registerProcessor('pre-roll-tap', PreRollTap);
-`;
 export const MIN_SPEECH_MS = 250;
 export const MAX_UTTERANCE_MS = 30_000;
-/**
- * Talking over the agent: this much of the caller's sound, with breaks between words of up to
- * BARGE_IN_GAP_MS, stops it. 320 ms with 120 ms breaks never stopped it on "stop, stop" (each word
- * has ~250 ms of loud sound and a longer break between them); replayed through this detector on
- * 27 Nov 2026, 250 ms / 400 ms stops it on "stop!", "stop, stop" and a sentence, not on coughs.
- */
-export const BARGE_IN_SPEECH_MS = 250;
-const BARGE_IN_GAP_MS = 400;
-/*
- * Voice-likeness (turn-gate.ts speechLikeness) does not decide anything here. Measured on 27 Nov
- * 2026 on a real browser recording and 16 voices, only 7–91% of the loud frames of real speech
- * passed it (26% for the real recording: a voice's fundamental lies below its 250 Hz band). Asked of
- * every frame, it cut phrases into pieces, stopped them from starting and made barge-in impossible.
- */
+export const BARGE_IN_SPEECH_MS = 320;
 
 const CALIBRATION_MS = 300;
 const BARGE_IN_CALIBRATION_MS = 400;
@@ -141,16 +110,6 @@ interface UseVoiceSessionOptions {
   onDebug?: (event: VoiceDebugEvent) => void;
   /** Overrides of the gate (see turn-gate.ts); a ratio of 0 switches that check off. */
   gate?: Partial<GateConfig>;
-  /**
-   * The microphone as the browser actually set it up (Q10): echo cancellation, noise suppression and
-   * gain control are requests a browser or device may not grant.
-   */
-  onMicReady?: (settings: MediaTrackSettings) => void;
-  /**
-   * How much quiet ends the phrase right now (ms), asked on every quiet frame: the Playground reads it
-   * from the live words (src/lib/voice/endpointing.ts). Without it, SILENCE_TIMEOUT_MS.
-   */
-  silenceTimeoutMs?: () => number;
 }
 
 const voiceLog = (event: string, detail?: Record<string, unknown>) => {
@@ -169,8 +128,6 @@ export function useVoiceSession({
   onListeningQuiet,
   onDebug,
   gate,
-  silenceTimeoutMs,
-  onMicReady,
 }: UseVoiceSessionOptions) {
   const [voiceState, setVoiceState] = useState<VoiceState>('idle');
   const [level, setLevel] = useState(0);
@@ -212,12 +169,6 @@ export function useVoiceSession({
   const lastRejectRef = useRef<Partial<Record<RejectReason, number>>>({});
   const onListeningQuietRef = useRef(onListeningQuiet);
   const onDebugRef = useRef(onDebug);
-  const silenceTimeoutRef = useRef(silenceTimeoutMs);
-  const onMicReadyRef = useRef(onMicReady);
-  onMicReadyRef.current = onMicReady;
-  /** The last moments of mic sound (Q10), and the audio-thread tap that fills it. */
-  const preRollRef = useRef<PreRoll | null>(null);
-  const preRollTapRef = useRef<{ node: AudioWorkletNode; url: string } | null>(null);
   const isFinalizingRef = useRef(false);
   const lastLevelPaintRef = useRef(0);
   const recoveryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -250,8 +201,7 @@ export function useVoiceSession({
     getPlaybackLevelRef.current = getPlaybackLevel;
     onListeningQuietRef.current = onListeningQuiet;
     onDebugRef.current = onDebug;
-    silenceTimeoutRef.current = silenceTimeoutMs;
-  }, [onUtterance, onSpeculate, onBargeIn, onError, onLevel, getPlaybackLevel, onListeningQuiet, onDebug, silenceTimeoutMs]);
+  }, [onUtterance, onSpeculate, onBargeIn, onError, onLevel, getPlaybackLevel, onListeningQuiet, onDebug]);
 
   if (!speakerRef.current) speakerRef.current = new SpeakerLevel(gateRef.current);
   const speaker = speakerRef.current;
@@ -348,14 +298,14 @@ export function useVoiceSession({
   );
 
   const finalizeUtterance = useCallback(
-    (reason: 'silence' | 'maximum' | 'model') => {
+    (reason: 'silence' | 'maximum') => {
       if (isFinalizingRef.current || stateRef.current !== 'user_speaking') return;
       const recording = recordingRef.current;
       const speculation = speculationRef.current;
       // The pause held: the utterance offered at its start is the final one,
       // and the recorder kept running since holds only silence.
       const pending: Promise<RecordingResult> | null =
-        (reason === 'silence' || reason === 'model') && speculation
+        reason === 'silence' && speculation
           ? speculation
           : recording
             ? Promise.all([...partsRef.current, recording.stopRaw()]).then(joinRecordings)
@@ -471,10 +421,6 @@ export function useVoiceSession({
             return;
           }
           recordingRef.current = recording;
-          // The sound just before the recorder started goes in front: the first syllable is kept.
-          const kept = preRollRef.current?.snapshot();
-          const rate = contextRef.current?.sampleRate;
-          if (kept?.length && rate) partsRef.current.unshift(preRollPiece(kept, rate));
         })
         .catch((cause) =>
           failAndResume(cause instanceof Error ? cause.message : 'Audio yozuvini boshlab bo‘lmadi'),
@@ -495,6 +441,12 @@ export function useVoiceSession({
     const now = performance.now();
     const frameMs = lastFrameAtRef.current ? Math.min(100, Math.max(0, now - lastFrameAtRef.current)) : 16;
     lastFrameAtRef.current = now;
+    /** Voice-like (harmonic, in the voice band)? Measured only when a decision needs it. */
+    const speechLike = () => {
+      const spectrum = new Float32Array(analyser.frequencyBinCount);
+      analyser.getFloatFrequencyData(spectrum);
+      return speechLikeness(spectrum, analyser.context.sampleRate, gateRef.current).speechLike;
+    };
 
     // What the agent is playing, held for a moment: its echo reaches the mic a little later.
     const playback = getPlaybackLevelRef.current?.() ?? 0;
@@ -553,8 +505,6 @@ export function useVoiceSession({
           clearCandidate();
           debug('rejected', { reason: 'too_short', level: rms });
         } else {
-          // The room's level, from quiet moments only: louder sound fed in here (the caller's own
-          // words, as Q7 did) raises the bar until the caller is no longer heard.
           if (!inTail && !loudEnough) {
             noiseFloorRef.current = noiseFloorRef.current * 0.98 + Math.min(rms, 0.04) * 0.02;
           }
@@ -585,14 +535,16 @@ export function useVoiceSession({
           predictedEcho * ECHO_MARGIN,
         );
         lastAiThresholdRef.current = threshold;
-        // An interruption must be loud enough and clearly the caller (not a quieter voice in the
-        // room); a click or thump is too short to add up to BARGE_IN_SPEECH_MS.
+        // An interruption must be loud enough, clearly the caller (not a quieter voice in the
+        // room) and shaped like a voice (not a click or thump): amplitude alone is not proof.
         const loudEnough = bargeInAllowedRef.current && rms >= threshold;
         const primary = loudEnough && speaker.allowsBargeIn(rms);
+        const voiceLike = primary && speechLike();
         if (loudEnough && !primary) debug('rejected', { reason: 'below_primary_level', level: rms });
+        else if (primary && !voiceLike) debug('rejected', { reason: 'not_speech_like', level: rms });
         if (!bargeInAllowedRef.current) {
           // The browser's own voice: no echo reference and no cancellation, so no interruptions.
-        } else if (primary) {
+        } else if (voiceLike) {
           if (!candidateSinceRef.current) beginCandidate(now, 'ai_speaking');
           else candidateLastVoiceAtRef.current = now;
           // Only time the caller is actually heard counts (not gaps between loud frames).
@@ -610,7 +562,7 @@ export function useVoiceSession({
             });
             onBargeInRef.current?.();
           }
-        } else if (candidateSinceRef.current && now - candidateLastVoiceAtRef.current > BARGE_IN_GAP_MS) {
+        } else if (candidateSinceRef.current && now - candidateLastVoiceAtRef.current > 120) {
           clearCandidate();
         } else if (!candidateSinceRef.current) {
           const trackingCap = Math.max(0.012, noiseFloorRef.current * 2);
@@ -636,9 +588,7 @@ export function useVoiceSession({
         debug('rejected', { reason: 'below_primary_level', level: rms });
       }
       const quiet = now - lastVoiceAtRef.current;
-      // Never shorter than the early pause plus a little: the speculative STT must get its chance.
-      const endAfter = Math.max(EARLY_SILENCE_MS + 100, silenceTimeoutRef.current?.() ?? SILENCE_TIMEOUT_MS);
-      if (quiet >= endAfter) finalizeUtterance('silence');
+      if (quiet >= SILENCE_TIMEOUT_MS) finalizeUtterance('silence');
       else if (now - speechStartedAtRef.current >= MAX_UTTERANCE_MS) finalizeUtterance('maximum');
       else if (quiet >= EARLY_SILENCE_MS && onSpeculateRef.current && !speculationRef.current) speculate();
     }
@@ -659,14 +609,6 @@ export function useVoiceSession({
       clearCandidate();
       sourceRef.current?.disconnect();
       sourceRef.current = null;
-      const tap = preRollTapRef.current;
-      preRollTapRef.current = null;
-      preRollRef.current = null;
-      if (tap) {
-        tap.node.port.onmessage = null;
-        tap.node.disconnect();
-        URL.revokeObjectURL(tap.url);
-      }
       analyserRef.current = null;
       streamRef.current?.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
@@ -718,15 +660,6 @@ export function useVoiceSession({
       stream.getAudioTracks().forEach((track) => {
         track.enabled = !mutedRef.current;
       });
-      const settings = stream.getAudioTracks()[0]?.getSettings?.();
-      if (settings) {
-        voiceLog('microphone_settings', {
-          echoCancellation: settings.echoCancellation,
-          noiseSuppression: settings.noiseSuppression,
-          autoGainControl: settings.autoGainControl,
-        });
-        onMicReadyRef.current?.(settings);
-      }
 
       const AudioContextCtor =
         window.AudioContext ??
@@ -740,26 +673,6 @@ export function useVoiceSession({
       analyser.smoothingTimeConstant = 0.2;
       const source = context.createMediaStreamSource(stream);
       source.connect(analyser);
-      // Q10: an audio-thread tap keeps the last PRE_ROLL_MS of sound (best effort: without
-      // AudioWorklet, recordings simply start when speech is detected, as before).
-      void (async () => {
-        try {
-          const url = URL.createObjectURL(new Blob([PRE_ROLL_WORKLET], { type: 'application/javascript' }));
-          await context.audioWorklet.addModule(url);
-          if (generation !== generationRef.current) {
-            URL.revokeObjectURL(url);
-            return;
-          }
-          const node = new AudioWorkletNode(context, 'pre-roll-tap');
-          const ring = new PreRoll((PRE_ROLL_MS / 1000) * context.sampleRate);
-          node.port.onmessage = (e: MessageEvent<Float32Array>) => ring.push(e.data);
-          source.connect(node);
-          preRollRef.current = ring;
-          preRollTapRef.current = { node, url };
-        } catch (err) {
-          voiceLog('pre_roll_unavailable', { error: String(err) });
-        }
-      })();
 
       startingRef.current = false;
       activeRef.current = true;
@@ -843,19 +756,7 @@ export function useVoiceSession({
 
   useEffect(() => () => cleanup(false), [cleanup]);
 
-  /**
-   * L3: the end-of-turn model is sure the caller has finished. The phrase ends now instead of after the
-   * rest of the silence wait — only while they are still quiet since the early pause (that pause's
-   * utterance is still the one on offer). True when it ended.
-   */
-  const endPhraseNow = useCallback((): boolean => {
-    if (stateRef.current !== 'user_speaking' || !speculationRef.current || isFinalizingRef.current) return false;
-    finalizeUtterance('model');
-    return true;
-  }, [finalizeUtterance]);
-
   return {
-    endPhraseNow,
     voiceState,
     level,
     error,

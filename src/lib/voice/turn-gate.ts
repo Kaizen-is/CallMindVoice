@@ -236,7 +236,7 @@ export interface VoiceDebugEvent {
   phase: TurnPhase;
   turnId: number;
   kind: 'phase' | 'accepted' | 'rejected' | 'barge_in' | 'finalized';
-  reason?: RejectReason | 'silence' | 'maximum' | 'model';
+  reason?: RejectReason | 'silence' | 'maximum';
   level?: number;
   reference?: number;
 }
