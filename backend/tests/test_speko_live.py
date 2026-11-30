@@ -108,13 +108,13 @@ def test_words_stream_and_the_phrase_finishes(fake_speko) -> None:  # noqa: ANN0
     assert fake.audio_bytes == 600
 
 
-def test_gemini_live_route_and_reset_drops_old_words(fake_speko) -> None:  # noqa: ANN001
+def test_scribe_live_route_and_reset_drops_old_words(fake_speko) -> None:  # noqa: ANN001
     fake = FakeSpeko(["eski", "gap", "yangi"])
 
     async def scenario() -> str:
         server = await fake_speko(fake)
         try:
-            stream = await speko_live.stream_for("u1", "sid-test-0002", "gemini_live", "t1")
+            stream = await speko_live.stream_for("u1", "sid-test-0002", "scribe_live", "t1")
             await stream.feed(b"\x00\x01" * 50)  # the agent's echo, say
             await stream.feed(b"\x00\x01" * 50)
             await stream.reset()  # its final ("eski gap") must not reach the next phrase
@@ -127,7 +127,17 @@ def test_gemini_live_route_and_reset_drops_old_words(fake_speko) -> None:  # noq
             server.close()
 
     assert asyncio.run(scenario()) == "yangi"
-    assert fake.configures[0]["routing"]["model"] == "gemini-3.5-transcribe-live"
+    assert fake.configures[0]["routing"]["model"] == "scribe_v3_live"
+
+
+def test_gemini_live_is_never_streamed_through_speko(fake_speko) -> None:  # noqa: ANN001
+    """With Speko set up but no GEMINI_API_KEY, gemini_live is not offered (Google only)."""
+
+    async def scenario() -> None:
+        await speko_live.stream_for("u1", "sid-test-0009", "gemini_live", "t1")
+
+    with pytest.raises(speko_live.LiveSttError, match="live_stt_not_configured"):
+        asyncio.run(scenario())
 
 
 def test_route_checks(client, sql, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001

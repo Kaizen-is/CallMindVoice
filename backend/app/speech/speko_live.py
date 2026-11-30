@@ -1,5 +1,5 @@
 """
-Live (streaming) speech-to-text through Speko: the words appear while the caller speaks.
+Live (streaming) speech-to-text from the cloud: the words appear while the caller speaks.
 
 The browser posts its microphone to /speech/live in quarter-second pieces of 16 kHz PCM (the same
 protocol as the in-app Zipformer model); for a Speko engine each call keeps one WebSocket open to
@@ -7,7 +7,8 @@ wss://router.speko.dev/v1/stt/stream and forwards the audio as it comes. Speko a
 `transcript.delta` (interim words, replaced by the next) and `transcript.final` (finished spans);
 every answer to the browser is the whole utterance heard so far.
 
-  gemini_live   gemini-3.5-transcribe-live (Google): a phrase at a time, as soon as the caller pauses
+  gemini_live   gemini-3.5-transcribe-live, straight from Google (gemini_live.py): word by word.
+                Never through Speko: when Google refuses, the live words fail.
   scribe_live   scribe_v3_live (ElevenLabs): word by word while they speak
 
 Speko bills the audio streamed, so a socket closes after IDLE_CLOSE_S without audio.
@@ -27,6 +28,8 @@ import websockets
 
 from app.env import env
 from app.jscompat import js_trim
+from app.speech.gemini_live import GeminiLiveError, GeminiLiveStream
+from app.speech.gemini_speech import gemini_speech_configured
 from app.speech.speko import speko_configured
 from app.speech.uz_script import uz_display
 from app.usage_log import UsageEntry, record_usage
@@ -46,6 +49,13 @@ IDLE_CLOSE_S = 60.0
 
 def live_engine(name: object) -> bool:
     return isinstance(name, str) and name in LIVE_ROUTES
+
+
+def live_ready(engine: str) -> bool:
+    """Whether this server can stream `engine`: Gemini from Google (GEMINI_API_KEY), Scribe from Speko."""
+    if engine == "gemini_live":
+        return gemini_speech_configured()
+    return speko_configured()
 
 
 def _stream_url() -> str:
@@ -278,9 +288,38 @@ class SpekoLiveStream:
             await ws.close()
 
 
+class GoogleLive:
+    """gemini_live: Google's own Live API (gemini_live.py), never Speko; its failures as LiveSttError."""
+
+    def __init__(self, language: str, tenant_id: str | None) -> None:
+        self.google = GeminiLiveStream(language, tenant_id)
+
+    @property
+    def last_used(self) -> float:
+        return self.google.last_used
+
+    async def _do(self, op: str, *args: bytes) -> object:
+        try:
+            return await getattr(self.google, op)(*args)
+        except GeminiLiveError as err:
+            raise LiveSttError(str(err)) from err
+
+    async def feed(self, pcm: bytes) -> str:
+        return await self._do("feed", pcm)  # type: ignore[return-value]
+
+    async def finish(self, pcm: bytes) -> str:
+        return await self._do("finish", pcm)  # type: ignore[return-value]
+
+    async def reset(self) -> None:
+        await self._do("reset")
+
+    async def close(self) -> None:
+        await self.google.close()
+
+
 # ── the open streams, one per (user, browser session, engine) ───────
 
-_streams: dict[tuple[str, str, str], SpekoLiveStream] = {}
+_streams: dict[tuple[str, str, str], "SpekoLiveStream | GoogleLive"] = {}
 _lock = asyncio.Lock()
 
 
@@ -292,15 +331,21 @@ async def _close_idle() -> None:
             await stream.close()
 
 
-async def stream_for(owner: str, sid: str, engine: str, tenant_id: str | None, language: str = "uz") -> SpekoLiveStream:
-    if not speko_configured():
-        raise LiveSttError("speko_not_configured")
+async def stream_for(
+    owner: str, sid: str, engine: str, tenant_id: str | None, language: str = "uz"
+) -> "SpekoLiveStream | GoogleLive":
+    if not live_ready(engine):
+        raise LiveSttError("live_stt_not_configured")
     async with _lock:
         await _close_idle()
         key = (owner, sid, engine)
         stream = _streams.get(key)
         if stream is None:
-            stream = SpekoLiveStream(engine, language, tenant_id)
+            stream = (
+                GoogleLive(language, tenant_id)
+                if engine == "gemini_live"
+                else SpekoLiveStream(engine, language, tenant_id)
+            )
             _streams[key] = stream
         return stream
 

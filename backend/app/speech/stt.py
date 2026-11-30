@@ -7,7 +7,7 @@ The STT layer — port of src/lib/speech/stt.ts. Turns one caller utterance
 Uzbek-primary agent and the better transcript wins — the caller waits for the
 slower one, never both. Without Whisper, Gemini covers the non-Uzbek side and
 stands in when Kotib is down. By name: GAPI (`gapi`), Zipformer in-process
-(`local`), gemini-3.5 via Speko (`gemini`), ElevenLabs Scribe via Speko
+(`local`), gemini-3.5 from Google, never Speko (`gemini`), ElevenLabs Scribe via Speko
 (`scribe`), BRB Whisper through the BRB speech proxy (`brb`).
 """
 
@@ -27,16 +27,13 @@ from app.speech.brb import STT_MODEL as BRB_STT_MODEL
 from app.speech.brb import brb_configured, brb_transcribe
 from app.speech.denoise import denoise
 from app.speech.gapi import gapi_configured, gapi_transcribe
+from app.speech.gemini_speech import GEMINI_STT_MODEL, gemini_speech_configured, gemini_transcribe_once
 from app.speech.numbers import uzbek_numbers_to_digits
 from app.speech.speko import (
-    SPEKO_GEMINI_ROUTE,
-    SPEKO_LIVE_MODEL,
-    SPEKO_LIVE_ROUTE,
     SPEKO_SCRIBE_LIVE_MODEL,
     SPEKO_SCRIBE_LIVE_ROUTE,
     SPEKO_SCRIBE_MODEL,
     SPEKO_SCRIBE_ROUTE,
-    SPEKO_STT_MODEL,
     speko_configured,
     speko_transcribe,
 )
@@ -75,8 +72,8 @@ def stt_engines() -> dict[str, bool]:
         "auto": bool(env("STT_TRANSCRIBE_URL") or env("WHISPER_TRANSCRIBE_URL")),
         "gapi": gapi_configured(),
         "local": zipformer.zipformer_available(),
-        "gemini": speko_configured(),
-        "gemini_live": speko_configured(),
+        "gemini": gemini_speech_configured(),
+        "gemini_live": gemini_speech_configured(),
         "scribe": speko_configured(),
         "scribe_live": speko_configured(),
         "brb": brb_configured(),
@@ -94,8 +91,8 @@ def stt_engine_ids() -> dict[str, bool]:
         "whisper": bool(env("WHISPER_TRANSCRIBE_URL")),
         "gapi": gapi_configured(),
         "local": zipformer.zipformer_available(),
-        "speko": speko_configured(),
-        "speko_live": speko_configured(),
+        "speko": gemini_speech_configured(),
+        "speko_live": gemini_speech_configured(),
         "gemini": has_gemini(),
         "scribe": speko_configured(),
         "scribe_live": speko_configured(),
@@ -220,23 +217,27 @@ async def _local_zipformer(audio: bytes) -> Transcript:
 
 
 async def _speko_gemini(audio: bytes, language: str | None = None, live: bool = False) -> Transcript:
-    """gemini-3.5 through Speko; `live` = its streaming variant (engine `speko_live` in the usage log)."""
-    engine, model, route = (
-        ("speko_live", SPEKO_LIVE_MODEL, SPEKO_LIVE_ROUTE) if live else ("speko", SPEKO_STT_MODEL, SPEKO_GEMINI_ROUTE)
-    )
+    """
+    gemini-3.5 straight from Google with GEMINI_API_KEY, never through Speko; `live` = the streaming choice
+    given one finished utterance (engine `speko_live`: the id keeps its old name). Google's transcription
+    model takes the recording as it came (a WAV).
+    """
+    engine = "speko_live" if live else "speko"
 
     async def work() -> Transcript:
         try:
-            text = await speko_transcribe(wav_to_pcm16k(audio), language, route)
+            if not gemini_speech_configured():
+                raise SttError("GEMINI_API_KEY is not set")
+            text = await gemini_transcribe_once(audio)
         except Exception as err:
-            raise SttError(f"{model}: {err or 'failed'}" if live else f"gemini-3.5: {err or 'failed'}") from err
+            raise SttError(f"gemini-3.5: {err or 'failed'}") from err
         return (
             {"text": text, "engine": engine, "language": language or "uz"}
             if text and not _is_hallucination(text)
             else _empty()
         )
 
-    return await _logged(engine, model, audio, work)
+    return await _logged(engine, GEMINI_STT_MODEL, audio, work)
 
 
 async def _speko_scribe(audio: bytes, language: str | None = None, live: bool = False) -> Transcript:

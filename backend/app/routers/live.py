@@ -20,7 +20,6 @@ from app.engine.bus import subscribe
 from app.ids import now_iso
 from app.jscompat import js_json
 from app.speech import speko_live, zipformer
-from app.speech.speko import speko_configured
 from app.speech.wav import pcm16_to_float
 
 log = logging.getLogger("callmind.live")
@@ -44,7 +43,7 @@ async def speech_live(request: Request, session: LoggedIn) -> JSONResponse:
       sid     the browser's session id (one per open call)
       op      feed | finish | reset | close
       audio   the PCM piece (feed, optionally finish)
-      engine  local (Zipformer, in the app; the default) | gemini_live | scribe_live (through Speko)
+      engine  local (Zipformer, in the app; the default) | gemini_live (Google) | scribe_live (Speko)
     """
     try:
         form = await request.form()
@@ -88,8 +87,9 @@ async def speech_live(request: Request, session: LoggedIn) -> JSONResponse:
 
 
 async def _speko_live(form, session: Session, engine: str) -> JSONResponse:  # noqa: ANN001
-    """The same operations, answered by a streaming Speko model (app/speech/speko_live.py)."""
-    if not speko_configured():
+    """The same operations, answered by a streaming cloud model (app/speech/speko_live.py): Gemini from
+    Google (never Speko), Scribe through Speko."""
+    if not speko_live.live_ready(engine):
         return _error("engine_not_available", 503)
     sid = form.get("sid")
     op = form.get("op")

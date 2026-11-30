@@ -19,6 +19,16 @@ FIXTURES = Path(__file__).parent / "fixtures"
 SECRET = "test-secret-öçü-2026"  # same secret as the TypeScript reference values in test_auth_parity.py
 
 
+@pytest.fixture(autouse=True)
+def _own_data_dir(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Every test gets its own empty data folder, so nothing it does (usage rows, caches, the session
+    secret) can reach the developer's data/ovoz.db. Tests that need the tables take `data_dir`."""
+    monkeypatch.setenv("CALLMIND_DATA_DIR", str(tmp_path_factory.mktemp("data")))
+    _reset_caches()
+    yield
+    _reset_caches()
+
+
 @pytest.fixture
 def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     con = sqlite3.connect(tmp_path / "ovoz.db")
@@ -66,7 +76,8 @@ def sql(data_dir: Path):
 
 
 PROVIDER_ENV = (
-    "GEMINI_API_KEY", "GEMINI_MODEL", "GEMINI_STT_MODEL", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "OPENAI_API_KEY",
+    "GEMINI_API_KEY", "GEMINI_MODEL", "GEMINI_STT_MODEL", "GEMINI_LIVE_URL",
+    "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "OPENAI_API_KEY",
     "OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_TIMEOUT_MS", "OPENAI_EMBEDDING_MODEL", "OLLAMA_BASE_URL", "OLLAMA_MODEL",
     "OLLAMA_API_KEY", "OLLAMA_KEEP_ALIVE", "OLLAMA_TIMEOUT_MS", "LLM_PROVIDER", "LLM_FALLBACK_MODEL", "TTS_BASE_URL",
     "TTS_CLIENT_ID", "TTS_CLIENT_SECRET", "TTS_JWT_TOKEN", "TTS_STREAM_CHUNK_SEC", "SPEKO_API_KEY", "SPEKO_BASE_URL",

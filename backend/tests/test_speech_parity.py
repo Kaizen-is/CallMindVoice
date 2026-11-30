@@ -159,7 +159,19 @@ def _digest_gemini(requests: list[dict]) -> None:
             r["body"] = {"geminiJson": body}
 
 
-@pytest.mark.parametrize("scenario", GOLDEN["stt"], ids=lambda s: s["name"])
+# Recorded when gemini-3.5 went through Speko; since 2026-11-30 Gemini's speech comes from Google only and a
+# Speko request for it is refused (the Google path is tested in test_speko_gemini.py / test_gemini_live.py).
+RETIRED_STT = {"speko_gemini_44k": "gemini-3.5 no longer goes through Speko (Google only since 2026-11-30)"}
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        pytest.param(s, marks=pytest.mark.skip(reason=RETIRED_STT[s["name"]])) if s["name"] in RETIRED_STT else s
+        for s in GOLDEN["stt"]
+    ],
+    ids=lambda s: s["name"],
+)
 def test_stt_matches_typescript(scenario: dict, data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _env(monkeypatch, scenario["env"])
     monkeypatch.setenv("ZIPFORMER_MODEL_DIR", str(data_dir / "no-model"))

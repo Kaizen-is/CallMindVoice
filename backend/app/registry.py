@@ -37,11 +37,11 @@ ENGINES: tuple[EngineInfo, ...] = (
     EngineInfo(
         "stt", "local", "Zipformer", "Open model (sherpa-onnx)", "app", True, ("uz",), 0, "models/uzbek-zipformer"
     ),
-    EngineInfo(
-        "stt", "speko", "gemini-3.5", "Google", "cloud", False, ("uz", "ru", "en"), 0.005, "SPEKO_API_KEY", via="Speko"
-    ),
-    # The streaming variant of gemini-3.5: in the Playground it streams (a phrase at a time, as soon as
-    # the caller pauses; app/speech/speko_live.py), elsewhere it gets one finished utterance.
+    # Gemini's speech comes straight from Google with GEMINI_API_KEY (app/speech/gemini_speech.py), never
+    # through Speko. The ids keep their Speko-era names: stored choices and usage rows use them.
+    EngineInfo("stt", "speko", "gemini-3.5", "Google", "cloud", False, ("uz", "ru", "en"), 0.005, "GEMINI_API_KEY"),
+    # The streaming variant of gemini-3.5: word by word from Google (app/speech/gemini_live.py); one
+    # finished utterance elsewhere.
     EngineInfo(
         "stt",
         "speko_live",
@@ -51,8 +51,7 @@ ENGINES: tuple[EngineInfo, ...] = (
         True,
         ("uz", "ru", "en"),
         None,
-        "SPEKO_API_KEY",
-        via="Speko",
+        "GEMINI_API_KEY",
     ),
     EngineInfo(
         "stt",
@@ -114,8 +113,8 @@ ENGINES: tuple[EngineInfo, ...] = (
         "SPEKO_API_KEY",
         via="Speko",
     ),
-    # Gemini's TTS through Speko (24 kHz only; other rates converted in app/speech/resample.py).
-    # Speko's model list carries no prices yet: None until they are known.
+    # Gemini's TTS from Google (24 kHz only; other rates converted in app/speech/resample.py; never through
+    # Speko). Prices: None until set here.
     EngineInfo(
         "tts",
         "gemini-3.8-flash-tts",
@@ -125,8 +124,7 @@ ENGINES: tuple[EngineInfo, ...] = (
         True,
         ("uz", "ru", "en"),
         None,
-        "SPEKO_API_KEY",
-        via="Speko",
+        "GEMINI_API_KEY",
     ),
     EngineInfo(
         "tts",
@@ -137,8 +135,7 @@ ENGINES: tuple[EngineInfo, ...] = (
         True,
         ("uz", "ru", "en"),
         None,
-        "SPEKO_API_KEY",
-        via="Speko",
+        "GEMINI_API_KEY",
     ),
 )
 
