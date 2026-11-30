@@ -5,7 +5,8 @@
 Start with `docs/handoff.md`: what CallMind is, where it runs, what is done, and the
 next steps (deploying the Python-only backend). Backend details:
 `backend/README.md`; proving ports identical to the TypeScript:
-`backend/tools/golden/README.md`.
+`backend/tools/golden/README.md`. Models and packages to install on a new machine
+(voice isolation, VAD, speaker check, end of turn): `docs/models-setup.md`.
 
 Rules:
 - Work on `main` (GitHub `Kaizen-is/CallMindVoice`), or a short branch per task merged into `main`. Push only when the user asks.
