@@ -27,7 +27,13 @@ from app.speech.brb import STT_MODEL as BRB_STT_MODEL
 from app.speech.brb import brb_configured, brb_transcribe
 from app.speech.denoise import denoise
 from app.speech.gapi import gapi_configured, gapi_transcribe
-from app.speech.gemini_speech import GEMINI_STT_MODEL, gemini_speech_configured, gemini_transcribe_once
+from app.speech.gemini_live import LANGUAGE_CODES, transcribe_recording
+from app.speech.gemini_speech import (
+    GEMINI_LIVE_STT_MODEL,
+    GEMINI_STT_MODEL,
+    gemini_speech_configured,
+    gemini_transcribe_once,
+)
 from app.speech.numbers import uzbek_numbers_to_digits
 from app.speech.speko import (
     SPEKO_SCRIBE_LIVE_MODEL,
@@ -38,6 +44,7 @@ from app.speech.speko import (
     speko_transcribe,
 )
 from app.speech.tts import pcm_to_wav
+from app.speech.uz_script import uz_display
 from app.speech.vocabulary import echoes_prompt, whisper_prompt
 from app.speech.wav import is_silent, wav_duration_ms, wav_to_pcm16k
 from app.usage_log import UsageEntry, record_usage
@@ -219,25 +226,41 @@ async def _local_zipformer(audio: bytes) -> Transcript:
 async def _speko_gemini(audio: bytes, language: str | None = None, live: bool = False) -> Transcript:
     """
     gemini-3.5 straight from Google with GEMINI_API_KEY, never through Speko; `live` = the streaming choice
-    given one finished utterance (engine `speko_live`: the id keeps its old name). Google's transcription
-    model takes the recording as it came (a WAV).
+    given one finished utterance (engine `speko_live`: the id keeps its old name).
+
+    With a language the Live API knows (uz, ru, en) the recording goes through it, as that API takes the
+    language (`gemini_live.transcribe_recording`); the one-shot model takes none and guessed Kazakh or
+    Turkish on short Uzbek phrases. When that route fails (refused, broken, too slow) the one-shot model
+    answers instead, its Uzbek put in Latin script too. Each attempt writes its own usage row.
     """
     engine = "speko_live" if live else "speko"
+    lang = language or "uz"
 
-    async def work() -> Transcript:
+    def heard(text: str) -> Transcript:
+        return {"text": text, "engine": engine, "language": lang} if text and not _is_hallucination(text) else _empty()
+
+    async def with_language() -> Transcript:
+        try:
+            text = await transcribe_recording(wav_to_pcm16k(audio), lang)
+        except Exception as err:
+            raise SttError(f"{GEMINI_LIVE_STT_MODEL}: {err or 'failed'}") from err
+        return heard(text)
+
+    async def one_shot() -> Transcript:
         try:
             if not gemini_speech_configured():
                 raise SttError("GEMINI_API_KEY is not set")
             text = await gemini_transcribe_once(audio)
         except Exception as err:
             raise SttError(f"gemini-3.5: {err or 'failed'}") from err
-        return (
-            {"text": text, "engine": engine, "language": language or "uz"}
-            if text and not _is_hallucination(text)
-            else _empty()
-        )
+        return heard(uz_display(text) if lang.startswith("uz") else text)
 
-    return await _logged(engine, GEMINI_STT_MODEL, audio, work)
+    if gemini_speech_configured() and lang.split("-")[0] in LANGUAGE_CODES:
+        try:
+            return await _logged(engine, GEMINI_LIVE_STT_MODEL, audio, with_language)
+        except SttError as err:
+            log.warning("[stt] gemini with language %s failed (%s); the one-shot model instead", lang, err)
+    return await _logged(engine, GEMINI_STT_MODEL, audio, one_shot)
 
 
 async def _speko_scribe(audio: bytes, language: str | None = None, live: bool = False) -> Transcript:
