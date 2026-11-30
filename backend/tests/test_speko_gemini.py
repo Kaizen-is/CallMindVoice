@@ -266,18 +266,51 @@ def test_google_refusal_without_speko_is_an_error(google_key) -> None:  # noqa: 
         asyncio.run(_collect(tts._raw_engine_pcm("Salom", voice, opts)))
 
 
-@pytest.mark.parametrize(
-    ("choice", "engine", "speko_model"),
-    [("gemini_live", "speko_live", "gemini-3.5-transcribe-live"), ("gemini", "speko", "gemini-3.5-transcribe")],
-)
-def test_gemini_one_utterance_from_google(google_key, speko_key, choice, engine, speko_model) -> None:  # noqa: ANN001
+@pytest.mark.parametrize(("choice", "engine"), [("gemini_live", "speko_live"), ("gemini", "speko")])
+def test_gemini_one_utterance_with_its_language(google_key, speko_key, monkeypatch, choice, engine) -> None:  # noqa: ANN001
+    """A finished recording goes through the Live API with uz-UZ (the one-shot model takes no language)."""
+    from tests.test_gemini_live import FakeGoogle
+    from tests.test_speko_live import _free_port
+
+    port = _free_port()
+    monkeypatch.setenv("GEMINI_LIVE_URL", f"ws://127.0.0.1:{port}")
+    fake = FakeGoogle(["Доллар", "курси", "қанча"])  # Uzbek in Cyrillic: shown in Latin
     seen: list[str] = []
-    answer = {"candidates": [{"content": {"parts": [{"text": "Salom dunyo"}]}}]}
+    _hosts(seen, httpx.Response(500))
+
+    async def scenario() -> dict:
+        import websockets
+
+        server = await websockets.serve(fake.handler, "127.0.0.1", port)
+        try:
+            return await stt.transcribe(_wav(), language="uz", engine=choice)
+        finally:
+            server.close()
+
+    heard = asyncio.run(scenario())
+    assert heard == {"text": "Dollar kursi qancha.", "engine": engine, "language": "uz"}
+    setup = fake.setups[0]["setup"]
+    assert setup["model"] == "models/gemini-3.5-transcribe-live"
+    assert setup["inputAudioTranscription"] == {"languageCodes": ["uz-UZ"]}
+    assert fake.stream_ends == 1 and fake.headers[0]["x-goog-api-key"] == "g-key"
+    assert seen == []  # neither the one-shot model nor Speko was asked
+
+
+@pytest.mark.parametrize(("choice", "engine"), [("gemini_live", "speko_live"), ("gemini", "speko")])
+def test_gemini_one_utterance_falls_back_to_the_one_shot_model(
+    google_key, speko_key, monkeypatch, choice, engine
+) -> None:  # noqa: ANN001, E501
+    from tests.test_speko_live import _free_port
+
+    monkeypatch.setenv("GEMINI_LIVE_URL", f"ws://127.0.0.1:{_free_port()}")  # nothing listens: the Live API fails
+    seen: list[str] = []
+    answer = {"candidates": [{"content": {"parts": [{"text": "Долар курсы қанша?"}]}}]}
     _hosts(seen, httpx.Response(200, json=answer))
     heard = asyncio.run(stt.transcribe(_wav(), language="uz", engine=choice))
-    assert heard == {"text": "Salom dunyo", "engine": engine, "language": "uz"}
+    assert heard == {"text": "Dolar kursi qansha?", "engine": engine, "language": "uz"}  # Latin, like live words
     assert seen == ["generativelanguage.googleapis.com/v1beta/models/gemini-3.5-transcribe:generateContent"]
-    # Google refuses: Speko's route to the same model takes the utterance.
+    # Google refuses that too: Speko's route to the same model takes the utterance (develop keeps
+    # Speko as the fallback).
     seen.clear()
     routes: list[str] = []
 
@@ -291,4 +324,31 @@ def test_gemini_one_utterance_from_google(google_key, speko_key, choice, engine,
     http.set_transport(httpx.MockTransport(handler))
     heard = asyncio.run(stt.transcribe(_wav(), language="uz", engine=choice))
     assert heard["text"] == "Salom Speko" and seen == ["generativelanguage.googleapis.com", "router.speko.dev"]
+    speko_model = "gemini-3.5-transcribe-live" if choice == "gemini_live" else "gemini-3.5-transcribe"
     assert any(speko_model in r for r in routes)
+
+
+def test_nothing_heard_with_the_language_is_not_guessed_again(google_key, monkeypatch) -> None:  # noqa: ANN001
+    """The Live API heard no words: that is the answer (the one-shot model is not asked to guess)."""
+    from app.speech import gemini_live
+    from tests.test_gemini_live import FakeGoogle
+    from tests.test_speko_live import _free_port
+
+    port = _free_port()
+    monkeypatch.setenv("GEMINI_LIVE_URL", f"ws://127.0.0.1:{port}")
+    monkeypatch.setattr(gemini_live, "RECORDING_WAIT_S", 0.3)
+    fake = FakeGoogle([])
+    seen: list[str] = []
+    _hosts(seen, httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "Hallo, nemen jullie"}]}}]}))
+
+    async def scenario() -> dict:
+        import websockets
+
+        server = await websockets.serve(fake.handler, "127.0.0.1", port)
+        try:
+            return await stt.transcribe(_wav(), language="uz", engine="gemini")
+        finally:
+            server.close()
+
+    assert asyncio.run(scenario())["text"] == ""
+    assert seen == []

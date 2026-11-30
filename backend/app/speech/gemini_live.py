@@ -16,8 +16,10 @@ pauses. The page's own end-of-speech detection sends `audioStreamEnd` ("hybrid V
 guide), so the final comes ~0.1–0.25 s after the pause instead of waiting for Google's silence timer.
 A session lasts at most 10 minutes; one that ends is reopened on the next piece.
 
-When Google refuses the session (the free plan's limits, an outage) and Speko is set up, the call
-goes on through Speko's route to the same model (phrase by phrase, as before 2026-11-20).
+When Google refuses the session (the free plan's limits, an outage) the call fails: Speko is never asked.
+
+`transcribe_recording` uses the same API for one finished recording, because only the Live API takes
+the language (`languageCodes`): see its docstring.
 """
 
 import asyncio
@@ -47,6 +49,11 @@ FINAL_WAIT_S = 1.2  # after audioStreamEnd, how long flush/finish wait for the f
 STALE_DROP_S = 1.5  # after a reset, transcripts of the audio before it are dropped at most this long
 LANGUAGE_CODES = {"uz": "uz-UZ", "ru": "ru-RU", "en": "en-US"}
 USAGE_ENGINE = "speko_live"  # the registry id of "gemini-3.5 live" (kept from when it went through Speko)
+RECORDING_PIECE = 3200  # a finished recording goes up in 100 ms pieces (16 kHz 16-bit mono), all at once
+RECORDING_TAIL = b"\x00\x00" * 4800  # then 0.3 s of quiet, so its last word is heard out
+RECORDING_WAIT_S = 4.0  # after audioStreamEnd, how long to wait for a recording's words
+RECORDING_MORE_S = 0.15  # after its first final, a moment for a second piece of it
+RECORDING_DEADLINE_S = 8.0  # the whole exchange, connecting included
 
 
 class GeminiLiveError(Exception):
@@ -62,11 +69,15 @@ def url() -> str:
 class GeminiLiveStream:
     """One call's live transcription (opened on first use, reopened when Google ends the session)."""
 
-    def __init__(self, language: str, tenant_id: str | None, vocabulary: list[str] | None = None) -> None:
+    def __init__(
+        self, language: str, tenant_id: str | None, vocabulary: list[str] | None = None, log_usage: bool = True
+    ) -> None:
         self.language = language
         self.tenant_id = tenant_id
         # Words the recogniser is biased towards (Q9): call terms, names (app.speech.vocabulary.live_words).
         self.vocabulary = vocabulary or []
+        self.log_usage = log_usage  # False: the caller writes the usage row (transcribe_recording)
+        self.closed_error: str | None = None  # why Google ended the last session, if it was an error
         self.ws: websockets.ClientConnection | None = None
         self.reader: asyncio.Task | None = None
         self.opening: asyncio.Task | None = None
@@ -176,11 +187,15 @@ class GeminiLiveStream:
         finally:
             if self.ws is ws:
                 self.ws = None
+            self.closed_error = error
             self._log_usage(error)
             self.final_event.set()
 
     def _log_usage(self, error: str | None) -> None:
         if not self.opened_at:
+            return
+        if not self.log_usage:
+            self.opened_at = 0.0
             return
         record_usage(
             UsageEntry(
@@ -295,3 +310,43 @@ class GeminiLiveStream:
         if self.reader is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(asyncio.shield(self.reader), 3)
+
+
+async def transcribe_recording(pcm16k: bytes, language: str) -> str:
+    """
+    One finished recording (16 kHz mono 16-bit PCM) → its words, through the Live API so that the
+    language goes with it (`languageCodes`, e.g. uz-UZ); Uzbek comes back in Latin script.
+
+    The one-shot model (gemini-3.5-transcribe, `gemini_speech.gemini_transcribe_once`) takes neither a
+    language nor an instruction: a system instruction gets 400 "Developer instruction is not enabled for
+    this model", a text part is ignored. Measured on 30 Nov 2026 with short Uzbek phrases: one-shot heard
+    "Kim bilan gaplashyapman?" as Turkish ("Kim bilir en yaşlı yapman?"), "Dollar kursi qancha?" as
+    Kazakh Cyrillic and "Ha, rahmat." as "Rahmat."; this way 5 of 5 came back right, in 1.35–1.8 s
+    (one-shot: ~1.6 s). The recording goes up at once (not in real time), then `audioStreamEnd`.
+
+    Raises GeminiLiveError when Google refuses, the session breaks or the deadline passes; '' is
+    "nothing heard". The caller writes the usage row.
+    """
+    stream = GeminiLiveStream(language, None, log_usage=False)
+    loop = asyncio.get_running_loop()
+    try:
+        async with asyncio.timeout(RECORDING_DEADLINE_S):
+            for i in range(0, len(pcm16k), RECORDING_PIECE):
+                await stream._audio(pcm16k[i : i + RECORDING_PIECE])
+            await stream._audio(RECORDING_TAIL)
+            stream.final_event.clear()
+            await stream._send({"realtimeInput": {"audioStreamEnd": True}})
+            until = loop.time() + RECORDING_WAIT_S
+            while not stream.finals and stream.ws is not None and loop.time() < until:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stream.final_event.wait(), until - loop.time())
+                stream.final_event.clear()
+            if stream.finals:
+                await asyncio.sleep(RECORDING_MORE_S)
+            elif stream.closed_error:
+                raise GeminiLiveError(stream.closed_error)
+            return stream._shown(stream._text())
+    except TimeoutError as err:
+        raise GeminiLiveError("gemini_live_timeout") from err
+    finally:
+        await stream.close()
