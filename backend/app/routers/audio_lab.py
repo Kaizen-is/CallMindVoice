@@ -277,6 +277,7 @@ async def simulate(request: Request, session: LoggedIn) -> Response:
                     "outcome": p.outcome,
                     "isolation": p.isolation,
                     "speaker": p.speaker,
+                    "acceptance": p.acceptance,
                     "raw": store.put(owner, to_wav(p.raw, rate16)),
                     "heard": store.put(owner, to_wav(p.heard, rate16)),
                 }

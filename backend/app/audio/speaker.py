@@ -10,9 +10,22 @@ MIN_JUDGE_MS get a voiceprint (TitaNet small, NVIDIA NeMo, on sherpa-onnx; ~11 m
 on one CPU thread) compared with the caller's by cosine similarity: below SPEAKER_CHECK_THRESHOLD the
 piece is muted. Shorter pieces follow the nearest judged piece (too short to judge alone).
 
-First turn: the longest piece defines the caller (the person at the mic usually speaks most); pieces
-that agree with it are enrolled together, nothing is muted yet. Later turns are checked, and pieces
-that clearly match refresh the voiceprint slowly.
+First turn: the longest piece defines a CANDIDATE voiceprint (the person at the mic usually speaks
+most); pieces that agree with it are enrolled together, nothing is muted. A first phrase whose judged
+speech mostly disagrees with its longest piece (two people talking at once) enrolls nothing.
+
+The first voice heard may be a colleague's (the caller had not spoken yet), so the candidate is not
+trusted to mute anyone until a later phrase matches it ("confirmed"). Until then a phrase that does
+not match is kept, reported as uncertain, and remembered as a challenger; when the next mismatching
+phrase matches the challenger instead, the two agreeing phrases become the caller's voiceprint and
+the first voice is dropped ("reassigned"). A confirmed voiceprint then stays as it is: no phrase
+refreshes it, so a louder voice cannot drift it towards someone else.
+
+Deliberate enrollment (the Playground's "tap to speak" first turn, `enroll_deliberate`): the phrase
+the caller started on purpose is learned as a LOCKED voiceprint, but only if it is clean: enough
+speech, its two halves the same voice, and the voice as recorded the same as what isolation kept (a
+second voice mixed in pulls them apart). Otherwise nothing is learned and the page asks again. A
+locked voiceprint changes only by another deliberate, clean enrollment (re-enrollment).
 
 Calibrated 26 Nov on benchmarks/stt-uz (10 speakers, 1 s pieces): caller lowest score 0.47, other
 speakers highest 0.52; at 0.40, 0% of the caller's pieces were muted and ~3% of other voices' kept.
@@ -44,8 +57,12 @@ log = logging.getLogger("callmind.audio.speaker")
 RATE = 16000
 MIN_JUDGE_MS = 800  # shorter pieces cannot be judged reliably on their own
 MIN_ENROLL_MS = 1500  # speech needed to learn the caller's voice
-REFRESH_MARGIN = 0.15  # a piece this far above the threshold refreshes the voiceprint
-REFRESH_RATE = 0.2
+# Deliberate enrollment (measured 30 Nov on 10 speakers, 4 s first phrases): clean and quiet-babble
+# phrases all pass; a colleague talking at the same time at the caller's level passes 3 in 10, 6 dB
+# louder 1 in 10, and none of those that pass gave a voiceprint that misses the caller.
+ENROLL_CONSISTENCY = 0.35  # the phrase's first and second half must be this alike (one voice throughout)
+ENROLL_CLEAN = 0.60  # the voice as recorded vs what isolation kept (another voice mixed in pulls them apart)
+MAX_ENROLL_DISAGREE = 0.5  # a first phrase whose judged speech mostly disagrees enrolls nothing
 CALL_TTL_S = 30 * 60
 MAX_CALLS = 2000
 FADE_MS = 15
@@ -135,6 +152,12 @@ class Voiceprint:
     vector: np.ndarray
     speech_ms: float
     updated: float
+    # False until a later phrase matches the first voice (see the module notes).
+    confirmed: bool = False
+    # The voice of the last phrase that did not match an unconfirmed voiceprint.
+    challenger: np.ndarray | None = None
+    # Learned from a deliberate, clean phrase: changes only by re-enrollment.
+    locked: bool = False
 
 
 @dataclass
@@ -161,15 +184,34 @@ class SpeakerDecision:
     pieces: list[Piece] = field(default_factory=list)
     threshold: float = 0.0
     ms: float = 0.0
+    # What the phrase says about whose voice it is:
+    #   candidate   the call's first voice, enrolled now (not yet trusted)
+    #   caller      matches the voiceprint      other   clearly does not (all muted)
+    #   mixed       the caller and other voices (the others muted)
+    #   uncertain   does not match a voiceprint that is not confirmed yet: kept
+    #   reassigned  agreed with the previous uncertain phrase: they are the caller now
+    #   short       too little speech to judge  none    nothing to judge (learning, no speech)
+    verdict: str = "none"
+    reference: str = "none"  # none | candidate | confirmed | locked: the voiceprint after this phrase
+    score: float | None = None  # the best match in the phrase
+    note: str = ""
+
+    @property
+    def swapped(self) -> bool:
+        return self.verdict == "reassigned"
 
     def as_json(self) -> dict:
         return {
             "status": self.status,
+            "verdict": self.verdict,
+            "reference": self.reference,
+            "score": None if self.score is None else round(self.score, 3),
             "keptMs": round(self.kept_ms),
             "mutedMs": round(self.muted_ms),
             "threshold": self.threshold,
             "ms": round(self.ms, 1),
             "pieces": [p.as_json() for p in self.pieces],
+            **({"note": self.note} if self.note else {}),
         }
 
 
@@ -204,6 +246,15 @@ def forget(call_id: str) -> None:
 def last_decision(call_id: str) -> SpeakerDecision | None:
     with _store_lock:
         return _last.get(call_id)
+
+
+def reference(call_id: str) -> str:
+    """none | candidate | confirmed | locked: what the call's voiceprint is worth right now."""
+    with _store_lock:
+        known = _prints.get(call_id)
+        if known is None:
+            return "none"
+        return "locked" if known.locked else "confirmed" if known.confirmed else "candidate"
 
 
 def reset() -> None:
@@ -265,10 +316,10 @@ def _decide(call_id: str, samples: np.ndarray) -> tuple[np.ndarray | None, Speak
         known = _prints.get(call_id)
 
     if known is None:
-        # First turn: the longest piece defines the caller; pieces that agree are enrolled with it.
+        # First turn: the longest piece defines a candidate; pieces that agree are enrolled with it.
         pieces = [Piece(s.start_ms, s.end_ms, None, True) for s in segs]
         if not judged or sum(lengths) < MIN_ENROLL_MS:
-            return None, SpeakerDecision("learning", sum(lengths), 0, pieces, limit)
+            return None, SpeakerDecision("learning", sum(lengths), 0, pieces, limit, note="too_little_speech")
         longest = max(judged, key=lambda i: lengths[i])
         ref = embed(_cut(samples, segs[longest]))
         enroll = [longest]
@@ -280,6 +331,11 @@ def _decide(call_id: str, samples: np.ndarray) -> tuple[np.ndarray | None, Speak
                     enroll.append(i)
         pieces[longest].score = 1.0
         enroll_ms = sum(lengths[i] for i in enroll)
+        judged_ms = sum(lengths[i] for i in judged)
+        if enroll_ms < judged_ms * (1 - MAX_ENROLL_DISAGREE):
+            # Two voices at once: learning from it could make the wrong person the caller, so nothing
+            # is enrolled; the next phrase tries again.
+            return None, SpeakerDecision("learning", sum(lengths), 0, pieces, limit, note="overlapped")
         vector = embed(np.concatenate([_cut(samples, segs[i]) for i in sorted(enroll)]))
 
         def enrol() -> None:
@@ -287,22 +343,57 @@ def _decide(call_id: str, samples: np.ndarray) -> tuple[np.ndarray | None, Speak
                 _prints.setdefault(call_id, Voiceprint(vector, enroll_ms, time.time()))
 
         callstate.change(enrol)  # held during a prefetch: only the phrase the turn uses enrols
-        return None, SpeakerDecision("enrolled", sum(lengths), 0, pieces, limit)
+        return None, SpeakerDecision(
+            "enrolled", sum(lengths), 0, pieces, limit, verdict="candidate", reference="candidate"
+        )
 
     pieces = []
     scores: dict[int, float] = {}
     for i in judged:
         scores[i] = float(embed(_cut(samples, segs[i])) @ known.vector)
+    whole: float | None = None
     if not judged and sum(lengths) >= VERIFY_MIN_SPEECH_MS:
-        # Only short pieces ("yaxshi", "yoki"): judged together, and muted only when clearly someone
-        # else (a short clip scores noisier, as for an interruption).
+        # Only short pieces ("yaxshi", "yoki"): judged together (a short clip scores noisier).
         whole = float(embed(np.concatenate([_cut(samples, s) for s in segs])) @ known.vector)
+    best = max(scores.values()) if scores else whole
+
+    confirmed_now = False
+    if not known.confirmed:
+        if best is None:
+            # Too short to tell anything: kept, the voiceprint stays a candidate.
+            callstate.change(lambda: _touch(call_id, known))
+            pieces = [Piece(s.start_ms, s.end_ms, None, True) for s in segs]
+            return None, SpeakerDecision(
+                "checked", sum(lengths), 0, pieces, limit, verdict="short", reference="candidate"
+            )
+        if best < limit:
+            return None, _challenge(call_id, known, samples, segs, lengths, scores, whole, limit)
+        # The first voice spoke again: it is the caller's. Checked as a confirmed voiceprint below.
+        confirmed_now = True
+
+    if whole is not None:
+        # Muted only when clearly someone else.
         keep = whole >= limit - VERIFY_MARGIN
         pieces = [Piece(s.start_ms, s.end_ms, whole, keep) for s in segs]
         kept_ms = sum(lengths) if keep else 0.0
         muted_ms = 0.0 if keep else sum(lengths)
-        callstate.change(lambda: _touch(call_id, known))
-        decision = SpeakerDecision("checked", kept_ms, muted_ms, pieces, limit)
+
+        def touch_short() -> None:
+            if confirmed_now:
+                _confirm(known)
+            _touch(call_id, known)
+
+        callstate.change(touch_short)
+        decision = SpeakerDecision(
+            "checked",
+            kept_ms,
+            muted_ms,
+            pieces,
+            limit,
+            verdict="caller" if keep else "other",
+            reference="locked" if known.locked else "confirmed",
+            score=whole,
+        )
         return (None if keep else np.zeros(len(samples), dtype=np.float32)), decision
     for i, seg in enumerate(segs):
         if i in scores:
@@ -314,28 +405,176 @@ def _decide(call_id: str, samples: np.ndarray) -> tuple[np.ndarray | None, Speak
     kept_ms = sum(p.end_ms - p.start_ms for p in pieces if p.kept)
     muted_ms = sum(p.end_ms - p.start_ms for p in pieces if not p.kept)
 
-    # Pieces that clearly match refresh the voiceprint (slowly, so it cannot drift to someone else).
-    sure = [i for i, sc in scores.items() if sc >= limit + REFRESH_MARGIN]
-    fresh = embed(np.concatenate([_cut(samples, segs[i]) for i in sure])) if sure else None
-    sure_ms = sum(lengths[i] for i in sure)
-
+    # The voiceprint itself stays as learned (no refresh): only its use is noted.
     def refresh() -> None:
-        with _store_lock:
-            if fresh is not None:
-                v = known.vector * (1 - REFRESH_RATE) + fresh * REFRESH_RATE
-                known.vector = v / max(1e-12, float(np.linalg.norm(v)))
-                known.speech_ms += sure_ms
-            known.updated = time.time()
-            if call_id in _prints:
-                _prints.move_to_end(call_id)
+        if confirmed_now:
+            _confirm(known)
+        _touch(call_id, known)
 
     callstate.change(refresh)
-    decision = SpeakerDecision("checked", kept_ms, muted_ms, pieces, limit)
+    verdict = "short" if not scores else "other" if not kept_ms else "mixed" if muted_ms else "caller"
+    decision = SpeakerDecision(
+        "checked",
+        kept_ms,
+        muted_ms,
+        pieces,
+        limit,
+        verdict=verdict,
+        reference="locked" if known.locked else "confirmed",
+        score=best,
+    )
     if muted_ms and not kept_ms:
         # Nothing was the caller: true silence, so the recogniser reports nothing heard (the room
         # noise left between muted pieces could otherwise be turned into words).
         return np.zeros(len(samples), dtype=np.float32), decision
     return (_mute(samples, pieces) if muted_ms else None), decision
+
+
+def _confirm(known: Voiceprint) -> None:
+    with _store_lock:
+        known.confirmed = True
+        known.challenger = None
+
+
+def _challenge(
+    call_id: str,
+    known: Voiceprint,
+    samples: np.ndarray,
+    segs: list[SpeechSegment],
+    lengths: list[float],
+    scores: dict[int, float],
+    whole: float | None,
+    limit: float,
+) -> SpeakerDecision:
+    """
+    A phrase that does not match a candidate voiceprint: kept (the candidate may be the wrong person),
+    and its voice remembered. Matching the previous such phrase, the two become the caller's voiceprint.
+    """
+    judged = sorted(scores) or list(range(len(segs)))
+    voice = embed(np.concatenate([_cut(samples, segs[i]) for i in judged]))
+    voice_ms = sum(lengths[i] for i in judged)
+    challenger = known.challenger
+    agree = challenger is not None and float(voice @ challenger) >= limit
+    best = max(scores.values()) if scores else whole
+    pieces = [Piece(s.start_ms, s.end_ms, scores.get(i, None if scores else whole), True) for i, s in enumerate(segs)]
+
+    def change() -> None:
+        with _store_lock:
+            if agree and challenger is not None:
+                v = challenger + voice
+                known.vector = v / max(1e-12, float(np.linalg.norm(v)))
+                known.speech_ms = voice_ms
+                known.confirmed = True
+                known.challenger = None
+            else:
+                known.challenger = voice
+            known.updated = time.time()
+            if call_id in _prints:
+                _prints.move_to_end(call_id)
+
+    callstate.change(change)
+    return SpeakerDecision(
+        "checked",
+        sum(lengths),
+        0,
+        pieces,
+        limit,
+        verdict="reassigned" if agree else "uncertain",
+        reference="confirmed" if agree else "candidate",
+        score=best,
+        note="matches the previous phrase, not the first voice" if agree else "first voice not confirmed yet",
+    )
+
+
+def _speech(samples: np.ndarray) -> np.ndarray:
+    segs = _segments(samples)
+    return np.concatenate([_cut(samples, s) for s in segs]) if segs else np.zeros(0, np.float32)
+
+
+def _decode16(wav: bytes) -> np.ndarray:
+    samples, rate = decode_wav(wav)
+    return samples if rate == RATE else resample(samples, rate, RATE)
+
+
+def enroll_deliberate(call_id: str, raw: bytes, isolated: bytes | None = None) -> SpeakerDecision:
+    """
+    Learn the caller's voice from a phrase they started on purpose (tap to speak), as a LOCKED
+    voiceprint, only if the phrase is clean (see the module notes); a failed enrollment changes
+    nothing and says why in `note`: too_short | two_voices | contaminated | no_speech | unavailable.
+    Replaces an earlier voiceprint (re-enrollment). Held during a prefetch like any change. Never raises.
+    """
+    started = time.perf_counter()
+    limit = threshold()
+
+    def failed(note: str, score: float | None = None) -> SpeakerDecision:
+        d = SpeakerDecision("enroll_failed", threshold=limit, verdict="enroll_failed", score=score, note=note)
+        d.reference = reference(call_id)
+        d.ms = (time.perf_counter() - started) * 1000
+
+        def remember() -> None:
+            with _store_lock:
+                _last[call_id] = d
+
+        callstate.report(remember)  # the page shows why, and asks again
+        log.info("[speaker] deliberate enrollment failed: %s (%s)", note, score)
+        return d
+
+    try:
+        if _test_embedder is None and not available():
+            return failed("unavailable")
+        x_raw = _decode16(raw)
+        x = _decode16(isolated) if isolated is not None else x_raw
+        segs = _segments(x)
+        speech_ms = sum(s.end_ms - s.start_ms for s in segs)
+        if not segs:
+            return failed("no_speech")
+        if speech_ms < MIN_ENROLL_MS:
+            return failed("too_short")
+        s = np.concatenate([_cut(x, seg) for seg in segs])
+        half = len(s) // 2
+        consistency = float(embed(s[:half]) @ embed(s[half:]))
+        if consistency < ENROLL_CONSISTENCY:
+            return failed("two_voices", consistency)
+        vector = embed(s)
+        clean = 1.0
+        if isolated is not None:
+            as_heard = _speech(x_raw)
+            clean = float(embed(as_heard) @ vector) if len(as_heard) else 0.0
+            if clean < ENROLL_CLEAN:
+                return failed("contaminated", clean)
+    except Exception as err:  # noqa: BLE001
+        log.warning("[speaker] enrollment failed: %s", err)
+        return failed("unavailable")
+
+    def enrol() -> None:
+        with _store_lock:
+            _prints[call_id] = Voiceprint(vector, speech_ms, time.time(), confirmed=True, locked=True)
+            _prints.move_to_end(call_id)
+            for key in [k for k in _recent if k[0] == call_id]:
+                _recent.pop(key, None)  # answers given against the old voiceprint
+
+    callstate.change(enrol)
+    pieces = [Piece(seg.start_ms, seg.end_ms, None, True) for seg in segs]
+    decision = SpeakerDecision(
+        "enrolled",
+        speech_ms,
+        0,
+        pieces,
+        limit,
+        verdict="locked",
+        reference="locked",
+        score=consistency,
+        note=f"consistency {consistency:.2f}, clean {clean:.2f}",
+    )
+    decision.ms = (time.perf_counter() - started) * 1000
+
+    def remember() -> None:
+        with _store_lock:
+            _last[call_id] = decision
+
+    callstate.report(remember)
+    log.info("[speaker] deliberate enrollment: locked (%s)", decision.note)
+    return decision
 
 
 def check(call_id: str, wav: bytes) -> tuple[bytes, SpeakerDecision]:
@@ -371,7 +610,7 @@ def check(call_id: str, wav: bytes) -> tuple[bytes, SpeakerDecision]:
             _last[call_id] = decision
             _purge(time.time())
 
-    callstate.change(remember)
+    callstate.report(remember)
     log.info(
         "[speaker] %s: kept %.0f ms, muted %.0f ms, scores %s (%.0f ms)",
         decision.status,
@@ -435,8 +674,12 @@ def verify(call_id: str, wav: bytes) -> Verdict:
         if speech_ms < VERIFY_MIN_SPEECH_MS:
             return done(Verdict("unknown", reason="too_short", speech_ms=speech_ms))
         score = float(embed(np.concatenate([_cut(audio, s) for s in segs])) @ known.vector)
-        verdict = "other" if score < threshold() - VERIFY_MARGIN else "caller"
-        return done(Verdict(verdict, score, "scored", speech_ms))
+        if score >= threshold() - VERIFY_MARGIN:
+            return done(Verdict("caller", score, "scored", speech_ms))
+        if not known.confirmed:
+            # The voiceprint may be the wrong person's (the call's first voice, not confirmed yet).
+            return done(Verdict("unknown", score, "unconfirmed_voiceprint", speech_ms))
+        return done(Verdict("other", score, "scored", speech_ms))
     except Exception as err:  # noqa: BLE001
         log.warning("[speaker] interruption check failed: %s", err)
         return done(Verdict("unknown", reason="failed"))

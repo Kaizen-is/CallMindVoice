@@ -8,7 +8,8 @@ speaker check compares each phrase with the voice learned from that first phrase
 of the file plays the caller's first phrase (by default the first phrase found), and the rest is
 cut into phrases the way the browser would (a phrase ends after 1.1 s of quiet, at most 30 s),
 each going through the same steps as a live browser turn: isolation from the call's state, the
-background check, the speaker check. What the agent would have heard is put back on the file's
+speaker check and the acceptance decision (app/audio/pipeline.py decide_phrase), what each phrase
+teaches the call held until it is decided. What the agent would have heard is put back on the file's
 timeline, so it can be played and transcribed against the original.
 
 The checks run whatever the live flags say (the point is to see them), with the lab's Nearfield
@@ -21,9 +22,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from app.audio import acceptance, callstate, nearfield, speaker
 from app.audio import isolation as iso
-from app.audio import nearfield, speaker
 from app.audio.dsp import resample, to_wav
+from app.audio.pipeline import decide_phrase, settle
 from app.audio.types import SpeechSegment
 from app.audio.vad import VADS, VadSettings
 from app.speech.wav import decode_wav
@@ -33,6 +35,21 @@ PHRASE_END_MS = 1100.0  # the browser ends a phrase after this much quiet
 MAX_PHRASE_MS = 30_000.0  # and never lets one run longer
 PAD_MS = 200.0
 
+# The acceptance's reason (app/audio/acceptance.py) -> the lab's outcome for the phrase.
+OUTCOMES = {
+    "speaker_match": "caller",
+    "quiet_caller_by_voice": "caller",
+    "caller_reassigned": "caller",
+    "no_speaker_check": "caller",
+    "others_muted": "partly",
+    "not_the_caller": "not_caller",
+    "isolation_suppressed": "background",
+    "suppressed_unverified": "background",
+    "no_speech": "no_speech",
+    "speaker_heard_no_speech": "no_speech",
+    "too_little_speech_to_enroll": "no_speech",
+}
+
 
 @dataclass
 class Phrase:
@@ -40,9 +57,10 @@ class Phrase:
     end_ms: float
     raw: np.ndarray  # 16 kHz, as sent
     heard: np.ndarray  # what STT would get (same length; silence where nothing is kept)
-    outcome: str  # first | caller | partly | not_caller | background | no_speech
+    outcome: str  # first | caller | partly | uncertain | not_caller | background | no_speech
     isolation: dict | None
     speaker: dict | None
+    acceptance: dict | None = None  # the decision a live turn would make (app/audio/acceptance.py)
 
 
 @dataclass
@@ -111,32 +129,30 @@ def simulate(
     try:
         for i, seg in enumerate([SpeechSegment(*caller), *phrases_of(x, caller)]):
             raw = _cut(x, seg.start_ms, seg.end_ms)
-            out, iso_info, sp_info, outcome = raw, None, None, "caller"
-            if use_iso:
-                out, stage = iso.isolate_sync(raw, RATE, model, post, call_id=call_id)
-                iso_info = _iso_brief(stage)
-                if iso_info["background"]:
-                    out, outcome = np.zeros(len(raw), np.float32), "background"
-            if use_speaker and outcome != "background":
-                wav, decision = speaker.check(call_id, to_wav(out, RATE))
-                sp_info = decision.as_json()
-                checked, _ = decode_wav(wav)  # other voices muted (unchanged when nothing was)
-                if len(checked) == len(out):
-                    out = checked
-                if decision.status in ("no_speech", "learning") and i > 0:
-                    outcome = "no_speech"
-                elif decision.muted_ms and not decision.kept_ms:
-                    outcome = "not_caller"
-                elif decision.muted_ms:
-                    outcome = "partly"
-            if i == 0:
+            raw_wav = to_wav(raw, RATE)
+            iso_info = None
+            # As a live turn decides (app/audio/pipeline.py decide_phrase): isolation, then the voice.
+            with callstate.held() as learned:
+                out_wav, stage = raw_wav, None
+                if use_iso:
+                    isolated, stage = iso.isolate_sync(raw, RATE, model, post, call_id=call_id)
+                    iso_info = _iso_brief(stage)
+                    out_wav = to_wav(isolated, RATE)
+                kept_wav, decided, decision = decide_phrase(call_id, raw_wav, out_wav, stage, False, use_speaker)
+            settle(call_id, learned, decided, decision)
+            out = decode_wav(kept_wav)[0] if decided.keeps else np.zeros(len(raw), np.float32)
+            sp_info = decision.as_json() if decision else None
+            outcome = OUTCOMES.get(decided.reason, "uncertain" if decided.keeps else "background")
+            if i == 0 and decided.keeps:
                 outcome = "first"
             heard = np.zeros(len(raw), np.float32)
-            heard[: len(out)] = out[: len(raw)]
+            n = min(len(out), len(raw))
+            heard[:n] = out[:n]
             a = int(seg.start_ms * RATE / 1000)
             heard_all[a : a + len(heard)] = heard
-            phrases.append(Phrase(seg.start_ms, seg.end_ms, raw, heard, outcome, iso_info, sp_info))
+            phrases.append(Phrase(seg.start_ms, seg.end_ms, raw, heard, outcome, iso_info, sp_info, decided.as_json()))
     finally:
         iso.forget(call_id)
         speaker.forget(call_id)
+        acceptance.forget(call_id)
     return Simulation(phrases, heard_all, use_iso, use_speaker, (time.perf_counter() - started) * 1000)

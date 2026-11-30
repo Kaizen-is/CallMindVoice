@@ -530,7 +530,9 @@ def test_a_call_simulated_over_a_file_checks_each_phrase_as_a_call_would() -> No
     sim = simulation.simulate(x, RATE)
     outcomes = [p.outcome for p in sim.phrases]
     assert outcomes[0] == "first" and outcomes[2] == "caller", outcomes
-    assert outcomes[1] == "background" and outcomes[3] == "background", outcomes  # the room, ignored
+    # The room, ignored: by voice where the voiceprint can judge it, by isolation's level where not.
+    assert outcomes[1] in ("background", "not_caller") and outcomes[3] in ("background", "not_caller"), outcomes
+    assert sim.phrases[1].acceptance["action"] == "drop" and sim.phrases[3].acceptance["action"] == "drop"
     assert sim.phrases[2].isolation["belowCallerDb"] < 6 and sim.phrases[1].isolation["belowCallerDb"] >= 15
     assert len(sim.heard) == len(x)
     colleague = sim.phrases[1]

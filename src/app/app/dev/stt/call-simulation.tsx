@@ -12,7 +12,7 @@ import { Button } from '@/components/ui/primitives';
 import { IconPause, IconPlay } from '@/components/icons';
 import type { LabKey } from './lab-text';
 
-type Outcome = 'first' | 'caller' | 'partly' | 'not_caller' | 'background' | 'no_speech';
+type Outcome = 'first' | 'caller' | 'partly' | 'uncertain' | 'not_caller' | 'background' | 'no_speech';
 
 interface SimPhrase {
   startMs: number;
@@ -25,6 +25,8 @@ interface SimPhrase {
     mutedMs: number;
     pieces: { startMs: number; endMs: number; score: number | null; kept: boolean }[];
   } | null;
+  /** The decision a live turn would make (backend/app/audio/acceptance.py). */
+  acceptance: { decision: 'accept' | 'reject' | 'uncertain'; reason: string; action: 'keep' | 'drop' } | null;
   raw: string;
   heard: string;
 }
@@ -44,6 +46,7 @@ const OUTCOME_TONE: Record<Outcome, string> = {
   first: 'bg-info-soft text-info',
   caller: 'bg-success-soft text-success',
   partly: 'bg-warning-soft text-warning',
+  uncertain: 'bg-warning-soft text-warning',
   not_caller: 'bg-danger-soft text-danger',
   background: 'bg-danger-soft text-danger',
   no_speech: 'bg-surface-2 text-ink-3',
@@ -251,6 +254,9 @@ export function CallSimulation({
                       <span className={cn('rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap', OUTCOME_TONE[p.outcome])}>
                         {tx(`o_${p.outcome}`)}
                       </span>
+                      {p.acceptance && (
+                        <div className="mt-1 font-mono text-[10.5px] text-ink-3">{p.acceptance.reason}</div>
+                      )}
                     </td>
                     <td className="py-2 pr-3 font-mono text-[11.5px] whitespace-nowrap text-ink-2">
                       {p.isolation

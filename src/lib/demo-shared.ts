@@ -17,7 +17,7 @@ export function demoLang(value: unknown): DemoLang {
  */
 export type DemoEvent =
   | { t: 'call'; callId: string; voiceFilter?: boolean; voiceIsolation?: boolean }
-  | { t: 'heard'; text: string; speaker?: SpeakerCheck; isolation?: IsolationReport }
+  | { t: 'heard'; text: string; speaker?: SpeakerCheck; isolation?: IsolationReport; acceptance?: AcceptanceReport }
   | { t: 'reply'; text: string; lang: Locale; end: 'transfer' | null; ms?: Record<string, number> }
   /** The reply so far, grown by the next sentence about to be voiced. */
   | { t: 'more'; text: string }
@@ -54,11 +54,38 @@ export interface IsolationReport {
 }
 
 /**
+ * The server's decision on a phrase (backend/app/audio/acceptance.py): may it reach STT as the caller's?
+ * `uncertain` means not enough evidence; `action` says what the policy did with it.
+ */
+export interface AcceptanceReport {
+  decision: 'accept' | 'reject' | 'uncertain';
+  reason: string;
+  action: 'keep' | 'drop';
+  /** Whether the call learned from it (a failed enrollment or a tapped turn is kept but teaches nothing). */
+  learns?: boolean;
+  /** The evidence per gate: isolation (level below the caller, suppressed), voice, speaker. */
+  gates: {
+    isolation?: { status: string; belowCallerDb?: number | null; suppressed?: boolean; levelInDb?: number | null; levelOutDb?: number | null };
+    voice?: { verdict: string; score: number | null; reason: string; speechMs: number };
+    voiceIsolated?: { verdict: string; score: number | null; reason: string; speechMs: number };
+    speaker?: { status: string; verdict: string; reference: string; score: number | null; threshold: number; keptMs: number; mutedMs: number };
+  };
+  ms: number;
+}
+
+/**
  * What the server's speaker check did with a phrase (SPEAKER_CHECK; backend/app/audio/speaker.py):
  * the caller's voice learned from their first turn, other people's voices muted before STT.
  */
 export interface SpeakerCheck {
-  status: 'enrolled' | 'checked' | 'learning' | 'no_speech' | 'unavailable';
+  status: 'enrolled' | 'enroll_failed' | 'checked' | 'learning' | 'no_speech' | 'unavailable';
+  /** Whose voice: candidate (first voice, not trusted yet) | caller | other | mixed | uncertain | reassigned | short | none. */
+  verdict?: string;
+  /** The call's voiceprint after this phrase: none | candidate | confirmed. */
+  reference?: 'none' | 'candidate' | 'confirmed' | 'locked';
+  /** The phrase's best match with the voiceprint. */
+  score?: number | null;
+  note?: string;
   keptMs: number;
   mutedMs: number;
   threshold: number;

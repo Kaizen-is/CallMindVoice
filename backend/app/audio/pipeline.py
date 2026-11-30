@@ -31,13 +31,14 @@ Live flags (all off by default):
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 
 import numpy as np
 
+from app.audio import acceptance, callstate, live_isolation, nearfield, speaker
 from app.audio import enhancement as enh
 from app.audio import isolation as iso
-from app.audio import live_isolation, nearfield, speaker
 from app.audio.dsp import conservative_gain, highpass, level_db, resample, to_wav, trim_edges
 from app.audio.types import AudioProcessingResult, StageResult, VadResult
 from app.audio.vad import VADS, VadSettings
@@ -395,73 +396,232 @@ def voice_filter_on(route: str) -> bool:
     return bool(opts and opts.voice_isolation) or speaker.enabled_for(route)
 
 
+def _silence() -> bytes:
+    return to_wav(np.zeros(0, dtype=np.float32), STT_RATE)
+
+
+class _UseUpload(Exception):
+    """The streamed phrase cannot stand in for the uploaded WAV."""
+
+
+Isolated = tuple[bytes, StageResult | None, bool]  # (audio, isolation stage or None, no speech)
+
+
+def _iso_gate(stage: StageResult | None) -> dict:
+    if stage is None:
+        return {"status": "off"}
+    return {
+        "status": stage.status,
+        "belowCallerDb": None if stage.below_caller_db is None else round(stage.below_caller_db, 1),
+        "suppressed": iso.is_background(stage),
+        "levelInDb": None if stage.level_in_db is None else round(stage.level_in_db, 1),
+        "levelOutDb": None if stage.level_out_db is None else round(stage.level_out_db, 1),
+    }
+
+
+def _speaker_gate(decision: speaker.SpeakerDecision) -> dict:
+    return {
+        "status": decision.status,
+        "verdict": decision.verdict,
+        "reference": decision.reference,
+        "score": None if decision.score is None else round(decision.score, 3),
+        "threshold": decision.threshold,
+        "keptMs": round(decision.kept_ms),
+        "mutedMs": round(decision.muted_ms),
+    }
+
+
+def decide_phrase(
+    call_id: str | None,
+    raw: bytes,
+    audio: bytes,
+    stage: StageResult | None,
+    no_speech: bool,
+    check_speaker: bool,
+) -> tuple[bytes, acceptance.Acceptance, speaker.SpeakerDecision | None]:
+    """
+    The acceptance decision for one phrase (app/audio/acceptance.py): `raw` as recorded, `audio` after
+    isolation (`stage`; None: isolation off). Returns what STT gets if the phrase is kept, the decision
+    and the speaker check's. Blocking (the speaker model): live turns run it in a worker thread. The
+    per-call changes it makes are held by the caller (`settle`).
+    """
+    decision: speaker.SpeakerDecision | None = None
+    gates: dict = {"isolation": _iso_gate(stage)}
+    cue = acceptance.current_cue()
+    if cue != acceptance.Cue():
+        gates["cue"] = cue.as_json()
+    if no_speech:
+        return audio, acceptance.reject("no_speech", **gates), None
+    if check_speaker and call_id and cue.enroll:
+        # The caller tapped to speak so their voice can be learned: from this phrase only if clean.
+        decision = speaker.enroll_deliberate(call_id, raw, audio if stage is not None else None)
+        gates["speaker"] = _speaker_gate(decision)
+        if decision.status == "enrolled":
+            return audio, acceptance.accept("enrolled_deliberate", **gates), decision
+        # Still their words (they asked to speak), so answered; nothing learned from them.
+        result = acceptance.uncertain("enrollment_failed", **gates)
+        result.teach = False
+        return audio, result, decision
+    reference = speaker.reference(call_id) if check_speaker and call_id else "none"
+    if check_speaker and call_id and cue.first_turn == "tap" and reference == "none" and not cue.deliberate:
+        # Tap-to-speak mode and nobody enrolled yet: a phrase the caller did not start is not taken.
+        return audio, acceptance.uncertain("awaiting_first_user", "drop", **gates), None
+    if check_speaker and call_id and cue.deliberate and reference != "none":
+        # The caller tapped to speak (recovery after a rejection): kept whatever the voice check says;
+        # reported, never learned from.
+        heard = speaker.verify(call_id, audio if stage is not None else raw)
+        gates["voice"] = heard.as_json()
+        result = acceptance.accept("deliberate_turn", **gates)
+        result.teach = False
+        return audio, result, None
+    if stage is not None and iso.is_background(stage):
+        # Isolation left it far below the caller's level: the room, or the caller speaking quietly
+        # (Nearfield keeps the NEAREST voice, and a quiet one can lose to the room). The voice decides.
+        if not (check_speaker and call_id and speaker.reference(call_id) != "none"):
+            return audio, acceptance.reject("isolation_suppressed", **gates), None
+        # Asked of the audio as recorded and of what isolation left (quiet but cleaner): the room can
+        # hide a quiet caller in either. Isolation is against the phrase, so the voice must clearly be
+        # the caller's: the full threshold, not the interruption check's margin.
+        as_heard = speaker.verify(call_id, raw)
+        isolated = speaker.verify(call_id, audio)
+        gates["voice"] = as_heard.as_json()
+        gates["voiceIsolated"] = isolated.as_json()
+        scored = [(v, src) for v, src in ((as_heard, raw), (isolated, audio)) if v.score is not None]
+        best = max(scored, key=lambda pair: pair[0].score, default=None)
+        if best is not None and best[0].verdict == "caller" and best[0].score >= speaker.threshold():
+            audio, decision = speaker.check(call_id, best[1])
+            gates["speaker"] = _speaker_gate(decision)
+            return audio, acceptance.from_speaker(decision, gates, quiet=True), decision
+        if best is not None and best[0].verdict == "other":
+            return audio, acceptance.reject("not_the_caller", **gates), None
+        return audio, acceptance.uncertain("suppressed_unverified", "drop", **gates), None
+    if check_speaker and call_id:
+        audio, decision = speaker.check(call_id, audio)
+        gates["speaker"] = _speaker_gate(decision)
+        return audio, acceptance.from_speaker(decision, gates), decision
+    return audio, acceptance.accept("no_speaker_check", **gates), None
+
+
+def settle(
+    call_id: str | None,
+    learned: list[callstate.Change],
+    result: acceptance.Acceptance,
+    decision: speaker.SpeakerDecision | None,
+) -> None:
+    """
+    Pass on what the phrase taught the call only if it may teach (`learns`: a voice turned away never
+    becomes the caller, isolation's near voice or the caller's level); its reports always. Then note it.
+    """
+    callstate.apply_each(learned if result.learns else callstate.keep_reports(learned))
+    if result.learns and decision is not None and decision.swapped and call_id:
+        # The caller turned out to be someone other than the call's first voice: isolation learned the
+        # first voice as the near one, so it starts again from the caller's next phrase.
+        callstate.change(lambda: iso.unprime(call_id))
+    acceptance.note(call_id, result)
+
+
+async def _accepted(
+    route: str,
+    call_id: str | None,
+    raw: bytes,
+    isolate: Callable[[], Awaitable[Isolated]],
+    check_speaker: bool,
+) -> bytes:
+    """
+    Isolation, the speaker check and the acceptance decision for one live phrase, with what the phrase
+    teaches the call held until it is decided (`settle`). Returns what STT gets (silence when dropped).
+    """
+    started = time.perf_counter()
+    with callstate.held() as learned:
+        audio, stage, no_speech = await isolate()
+        audio, result, decision = await asyncio.to_thread(
+            decide_phrase, call_id, raw, audio, stage, no_speech, check_speaker
+        )
+    result.ms = (time.perf_counter() - started) * 1000
+    settle(call_id, learned, result, decision)
+    log.info(
+        "[audio] %s turn: %s (%s) isolation=%s speaker=%s",
+        route,
+        result.decision,
+        result.reason,
+        stage.status if stage else "off",
+        decision.verdict if decision else "-",
+    )
+    return audio if result.keeps else _silence()
+
+
+def _clip_isolation(wav: bytes, route: str, call_id: str | None, opts: ProcessingOptions | None):  # noqa: ANN202
+    async def run() -> Isolated:
+        if opts is None:
+            return wav, None, False
+        try:
+            samples, rate = decode_wav(wav)
+        except ValueError:
+            return wav, None, False
+        fallback = "reject" if env("VOICE_ISOLATION_FALLBACK", "original").lower() == "reject" else "original"
+        result = await run_pipeline(samples, rate, opts, fallback=fallback, call_id=call_id)
+        stage = result.stage("voice_isolation") if opts.voice_isolation else None
+        if call_id and stage:
+            iso.note(call_id, stage)  # the page's debug view shows what isolation did
+        log.info(
+            "[audio] %s turn: isolation=%s (%s ms) vad=%s total=%.0f ms",
+            route,
+            stage.status if stage else "-",
+            round(stage.ms) if stage else 0,
+            result.vad.engine if result.vad else "off",
+            result.total_ms,
+        )
+        no_speech = result.vad is not None and not result.vad.segments
+        return to_wav(result.samples, result.sample_rate), stage, no_speech
+
+    return run
+
+
 async def prepare_for_stt(wav: bytes, route: str, call_id: str | None = None) -> bytes:
     """
-    A live turn's utterance before STT. With every flag off (the default) this returns `wav` itself.
-    Raises IsolationRejected only under VOICE_ISOLATION_FALLBACK=reject.
+    A live turn's utterance before STT, without the speaker check (`prepare_live` adds it). With every
+    flag off (the default) this returns `wav` itself. Raises IsolationRejected only under
+    VOICE_ISOLATION_FALLBACK=reject.
     """
     opts = live_options(route)
     if opts is None:
         return wav
-    try:
-        samples, rate = decode_wav(wav)
-    except ValueError:
-        return wav
-    fallback = "reject" if env("VOICE_ISOLATION_FALLBACK", "original").lower() == "reject" else "original"
-    result = await run_pipeline(samples, rate, opts, fallback=fallback, call_id=call_id)
-    iso_stage = result.stage("voice_isolation")
-    if call_id and iso_stage and opts.voice_isolation:
-        iso.note(call_id, iso_stage)  # the page's debug view shows what isolation did
-        if iso.is_background(iso_stage):
-            # What is left after isolation is far quieter than the caller: the room, not them.
-            log.info("[audio] %s turn: background (%.0f dB below the caller)", route, iso_stage.below_caller_db)
-            return to_wav(np.zeros(0, dtype=np.float32), STT_RATE)
-    log.info(
-        "[audio] %s turn: isolation=%s (%s ms) vad=%s total=%.0f ms",
-        route,
-        iso_stage.status if iso_stage else "-",
-        round(iso_stage.ms) if iso_stage else 0,
-        result.vad.engine if result.vad else "off",
-        result.total_ms,
-    )
-    if result.vad is not None and not result.vad.segments:
-        return to_wav(np.zeros(0, dtype=np.float32), result.sample_rate)  # no speech: STT hears silence
-    return to_wav(result.samples, result.sample_rate)
+    return await _accepted(route, call_id, wav, _clip_isolation(wav, route, call_id, opts), check_speaker=False)
 
 
 async def prepare_streamed(wav: bytes, route: str, call_id: str, seq: int, samples: int) -> bytes:
     """
     `prepare_live` for a phrase the browser streamed while the caller spoke (app/audio/live_isolation.py):
-    isolation has already run piece by piece, so only its last ~50 ms, the background check, the
-    server VAD (if on) and the speaker check remain. Anything wrong with the stream: the uploaded
+    isolation has already run piece by piece, so only its last ~50 ms, the server VAD (if on), the
+    speaker check and the acceptance decision remain. Anything wrong with the stream: the uploaded
     `wav` goes through `prepare_live` as before.
     """
     opts = live_options(route)
     if not opts or not opts.voice_isolation:
         return await prepare_live(wav, route, call_id)
-    try:
-        got = await live_isolation.take(call_id, seq, samples)
-    except Exception as err:  # noqa: BLE001
-        log.warning("[audio] %s turn: streamed phrase unusable: %s", route, err)
-        got = None
-    if got is None:
-        return await prepare_live(wav, route, call_id)
-    try:
+
+    async def streamed() -> Isolated:
+        try:
+            got = await live_isolation.take(call_id, seq, samples)
+        except Exception as err:  # noqa: BLE001
+            log.warning("[audio] %s turn: streamed phrase unusable: %s", route, err)
+            got = None
+        if got is None:
+            raise _UseUpload
         out, stage = got
         iso.note(call_id, stage)
-        if iso.is_background(stage):
-            log.info("[audio] %s turn: background (%.0f dB below the caller)", route, stage.below_caller_db)
-            return to_wav(np.zeros(0, dtype=np.float32), STT_RATE)
+        no_speech = False
         if opts.vad in ("energy", "silero"):
             rest = await run_pipeline(out, STT_RATE, replace(opts, profile="minimal", voice_isolation=False))
-            if rest.vad is not None and not rest.vad.segments:
-                return to_wav(np.zeros(0, dtype=np.float32), STT_RATE)
+            no_speech = rest.vad is not None and not rest.vad.segments
             out = rest.samples
-        clean = to_wav(out, STT_RATE)
-        if speaker.enabled_for(route):
-            clean, _ = await asyncio.to_thread(speaker.check, call_id, clean)
         log.info("[audio] %s turn: isolated while spoken (%.0f ms waited at the end)", route, stage.ms)
-        return clean
+        return to_wav(out, STT_RATE), stage, no_speech
+
+    try:
+        return await _accepted(route, call_id, wav, streamed, check_speaker=speaker.enabled_for(route))
+    except _UseUpload:
+        return await prepare_live(wav, route, call_id)
     except Exception as err:  # noqa: BLE001
         log.warning("[audio] %s turn: streamed phrase failed, the uploaded audio used: %s", route, err)
         return await prepare_live(wav, route, call_id)
@@ -469,22 +629,23 @@ async def prepare_streamed(wav: bytes, route: str, call_id: str, seq: int, sampl
 
 async def prepare_live(wav: bytes, route: str, call_id: str | None = None) -> bytes:
     """
-    `prepare_for_stt` for a live turn that must never fail because of preprocessing: an unexpected
-    error passes the original audio on; a rejection (fallback "reject") becomes silence, which STT
-    reports as nothing heard, so the agent asks again instead of acting on untrusted audio.
-    Then the speaker check (SPEAKER_CHECK) mutes voices that are not the caller's.
+    `prepare_for_stt` plus the speaker check (SPEAKER_CHECK), for a live turn that must never fail
+    because of preprocessing: an unexpected error passes the original audio on; a rejection (fallback
+    "reject") becomes silence, which STT reports as nothing heard, so the agent asks again instead of
+    acting on untrusted audio.
     """
+    opts = live_options(route)
+    check = bool(call_id) and speaker.enabled_for(route)
+    if opts is None and not check:
+        return wav
     try:
-        out = await prepare_for_stt(wav, route, call_id)
-        if call_id and speaker.enabled_for(route):
-            out, _ = await asyncio.to_thread(speaker.check, call_id, out)
-        return out
+        return await _accepted(route, call_id, wav, _clip_isolation(wav, route, call_id, opts), check)
     except IsolationRejected:
         log.warning("[audio] %s turn rejected: voice isolation unavailable (fallback=reject)", route)
-        return to_wav(np.zeros(0, dtype=np.float32), STT_RATE)
+        return _silence()
     except Exception as err:  # noqa: BLE001
         log.warning("[audio] %s turn preprocessing failed, original audio used: %s", route, err)
-        if call_id and speaker.enabled_for(route):
+        if call_id and check:
             # Still mute the voices that are not the caller's (check never raises).
             wav, _ = await asyncio.to_thread(speaker.check, call_id, wav)
         return wav

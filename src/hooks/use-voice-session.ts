@@ -12,9 +12,12 @@ import {
 } from '@/lib/audio';
 import {
   DEFAULT_GATE,
+  interruptionOutcome,
   phaseOf,
   SpeakerLevel,
   TurnLedger,
+  type BargeInCheck,
+  type BargeInVerdict,
   type GateConfig,
   type RejectReason,
   type TurnPhase,
@@ -55,6 +58,8 @@ class PreRollTap extends AudioWorkletProcessor {
 registerProcessor('pre-roll-tap', PreRollTap);
 `;
 export const MIN_SPEECH_MS = 250;
+/** A tapped turn waits this long for the caller's first words before it gives up. */
+const MANUAL_START_WAIT_MS = 6_000;
 export const MAX_UTTERANCE_MS = 30_000;
 /**
  * Talking over the agent: this much of the caller's sound, with breaks between words of up to
@@ -103,15 +108,18 @@ const DEBUG_REJECT_EVERY_MS = 500;
  * the model to hear speech first.
  */
 /**
- * Server-checked interruptions (`verifyBargeIn`): the agent is turned down at once, and stopped
- * only when the first VERIFY_AFTER_MS of the interruption is the caller's voice. Waiting longer
- * than VERIFY_TIMEOUT_MS for the answer lets the interruption through (as before the check).
- * A voice judged not the caller cannot start another interruption for NOT_CALLER_COOLDOWN_MS.
+ * Server-checked interruptions (`verifyBargeIn`), in two stages. A: the agent is turned down at once
+ * (not stopped) and the interruption recorded. B: once VERIFY_AFTER_MS of it is recorded the server
+ * says whose voice it is (turn-gate.ts interruptionOutcome): the caller's stops the agent, anyone
+ * else's lets it go on at full volume; too short to judge gets VERIFY_EXTEND_MS more and one more
+ * look; still unknown (or no answer within VERIFY_TIMEOUT_MS), it stops the agent only if it reached
+ * the caller's own level. A rejected voice cannot start another interruption for NOT_CALLER_COOLDOWN_MS.
  */
 const VERIFY_AFTER_MS = 800;
+const VERIFY_EXTEND_MS = 500;
 const VERIFY_TIMEOUT_MS = 1_500;
 const NOT_CALLER_COOLDOWN_MS = 2_000;
-export type BargeInVerdict = 'caller' | 'other' | 'unknown';
+export type { BargeInCheck, BargeInVerdict };
 const UNCONFIRMED_MS = 900;
 const NOT_SPEECH_COOLDOWN_MS = 800;
 /** `?vad=energy` in the page address keeps the energy VAD only (comparison, troubleshooting). */
@@ -156,8 +164,26 @@ interface UseVoiceSessionOptions {
    * interruption first calls `onBargeInPending(true)` (turn the agent down), and `onBargeIn` only
    * follows for "caller" or "unknown"; "other" calls `onBargeInPending(false)` and the agent goes on.
    */
-  verifyBargeIn?: (wav: Blob) => Promise<BargeInVerdict>;
+  verifyBargeIn?: (wav: Blob) => Promise<BargeInVerdict | BargeInCheck>;
   onBargeInPending?: (pending: boolean) => void;
+  /**
+   * The server checks each phrase's voice against the caller's (speaker check, voice filter on). Then
+   * loudness is only a pre-filter: speech quieter than the caller's learned level still starts a
+   * phrase (or an interruption check) when the neural VAD hears speech, and the server decides.
+   */
+  serverChecksVoice?: boolean;
+  /**
+   * The caller's level is learned from a phrase only once the page reports the server's verdict on it
+   * (`settleSpeakerLevel`): a loud colleague's phrase then never becomes "the caller's level".
+   * Without it (pages that get no verdict) each finished phrase is learned at once.
+   */
+  levelAwaitsServer?: boolean;
+  /**
+   * The mic may start turns on its own (default). False: only `startManualTurn` (tap to speak)
+   * starts one, and nothing interrupts the agent: the Playground's first turn before the caller's
+   * voice is enrolled (AWAITING_FIRST_USER), so room talk can neither become a turn nor be learned.
+   */
+  handsFree?: boolean;
   onError?: (message: string, code: VoiceErrorCode) => void;
   /**
    * The RMS (0–1) of what the agent is playing right now (VoiceOut.rms()). With it, the agent's
@@ -215,6 +241,9 @@ export function useVoiceSession({
   postPhrasePiece,
   silenceTimeoutMs,
   onMicReady,
+  serverChecksVoice = false,
+  levelAwaitsServer = false,
+  handsFree = true,
 }: UseVoiceSessionOptions) {
   const [voiceState, setVoiceState] = useState<VoiceState>('idle');
   const [level, setLevel] = useState(0);
@@ -297,13 +326,33 @@ export function useVoiceSession({
   const pendingVerifyRef = useRef<{ id: number } | null>(null);
   const verifySeqRef = useRef(0);
   const notCallerUntilRef = useRef(0);
+  const serverChecksVoiceRef = useRef(serverChecksVoice);
+  const levelAwaitsServerRef = useRef(levelAwaitsServer);
+  levelAwaitsServerRef.current = levelAwaitsServer;
+  const handsFreeRef = useRef(handsFree);
+  handsFreeRef.current = handsFree;
+  /** The current phrase was started by the caller's tap; and whether any speech was heard in it yet. */
+  const manualRef = useRef(false);
+  const manualHeardRef = useRef(false);
+  /** Phrases finalized in this session: the agent is greeting only before the first one. */
+  const finalizedCountRef = useRef(0);
+  /** The current candidate reached the caller's own level at least once (else it is a quiet one). */
+  const candidateAtLevelRef = useRef(false);
+  /** The level of whoever is speaking this phrase (a slow average of its speech, held at its peak). */
+  const phraseEmaRef = useRef(0);
+  const phraseLevelRef = useRef(0);
+  const notePhraseLevel = (rms: number) => {
+    phraseEmaRef.current = phraseEmaRef.current ? phraseEmaRef.current * 0.9 + rms * 0.1 : rms;
+    phraseLevelRef.current = Math.max(phraseLevelRef.current * 0.998, phraseEmaRef.current);
+  };
 
   useEffect(() => {
     verifyBargeInRef.current = verifyBargeIn;
     onBargeInPendingRef.current = onBargeInPending;
     streamPhrasesRef.current = streamPhrases;
     postPhrasePieceRef.current = postPhrasePiece;
-  }, [verifyBargeIn, onBargeInPending, streamPhrases, postPhrasePiece]);
+    serverChecksVoiceRef.current = serverChecksVoice;
+  }, [verifyBargeIn, onBargeInPending, streamPhrases, postPhrasePiece, serverChecksVoice]);
 
   useEffect(() => {
     onUtteranceRef.current = onUtterance;
@@ -321,7 +370,13 @@ export function useVoiceSession({
   const speaker = speakerRef.current;
 
   const currentPhase = useCallback(
-    (): TurnPhase => phaseOf(stateRef.current, { inTailGuard: performance.now() < tailGuardUntilRef.current }),
+    (): TurnPhase =>
+      phaseOf(stateRef.current, {
+        inTailGuard: performance.now() < tailGuardUntilRef.current,
+        // The agent's opening, before the caller has spoken (guarded start: nothing interrupts it).
+        greeting: speakerRef.current?.interruptionsOpen() === false && finalizedCountRef.current === 0,
+        awaitingFirstUser: !handsFreeRef.current,
+      }),
     [],
   );
 
@@ -335,12 +390,14 @@ export function useVoiceSession({
         if (now - (lastRejectRef.current[reason] ?? 0) < DEBUG_REJECT_EVERY_MS) return;
         lastRejectRef.current[reason] = now;
       }
+      const neural = neuralRef.current?.live ? neuralRef.current : null;
       sink({
         at: now,
         phase: currentPhase(),
         turnId: ledgerRef.current.currentId,
         kind,
         reference: speakerRef.current?.reference(),
+        ...(neural ? { prob: neural.speech.latest } : {}),
         ...extra,
       });
     },
@@ -369,6 +426,11 @@ export function useVoiceSession({
     dropPendingVerify();
     candidateSinceRef.current = 0;
     candidateLastVoiceAtRef.current = 0;
+    candidateAtLevelRef.current = false;
+    manualRef.current = false;
+    manualHeardRef.current = false;
+    phraseEmaRef.current = 0;
+    phraseLevelRef.current = 0;
     voicedMsRef.current = 0;
     speechStartedAtRef.current = 0;
     lastVoiceAtRef.current = 0;
@@ -406,6 +468,8 @@ export function useVoiceSession({
         return;
       }
       tailGuardUntilRef.current = performance.now() + TAIL_GUARD_MS;
+      // REARMING: sound from the agent's turn (its echo, talk over it) is not the next phrase's start.
+      preRollRef.current?.clear();
     }
     clearCandidate();
     setError(null);
@@ -433,7 +497,7 @@ export function useVoiceSession({
   );
 
   const finalizeUtterance = useCallback(
-    (reason: 'silence' | 'maximum' | 'model') => {
+    (reason: 'silence' | 'maximum' | 'model' | 'manual') => {
       if (isFinalizingRef.current || stateRef.current !== 'user_speaking') return;
       const recording = recordingRef.current;
       const speculation = speculationRef.current;
@@ -455,8 +519,11 @@ export function useVoiceSession({
       finalizedRef.current = pending;
       // Streamed while spoken: the turn names it. The pause held: the speculation already does.
       const endMark = phraseRef.current?.end() ?? null;
-      const final =
-        pending === speculation || !endMark ? pending : pending.then((r) => ({ ...r, phrase: endMark }));
+      const manual = manualRef.current;
+      manualRef.current = false;
+      const final = (pending === speculation || !endMark ? pending : pending.then((r) => ({ ...r, phrase: endMark }))).then(
+        (r) => (manual ? { ...r, manual: true } : r),
+      );
       const timing: UtteranceTiming = {
         speechEndedAt: lastVoiceAtRef.current || performance.now(),
         finalizedAt: performance.now(),
@@ -470,9 +537,14 @@ export function useVoiceSession({
       candidateSinceRef.current = 0;
       speechStartedAtRef.current = 0;
       lastVoiceAtRef.current = 0;
+      phraseEmaRef.current = 0;
+      phraseLevelRef.current = 0;
       // FINALIZING -> THINKING: from here nothing the mic hears joins or replaces this turn.
       const turnId = ledgerRef.current.currentId;
-      speakerRef.current?.commitUtterance();
+      finalizedCountRef.current += 1;
+      // Learned once the server says whose voice it was (`settleSpeakerLevel`), where the page says so.
+      if (levelAwaitsServerRef.current) speakerRef.current?.holdUtterance();
+      else speakerRef.current?.commitUtterance();
       transition('processing');
       debug('finalized', { reason, turnId });
       voiceLog('speech_ended', { reason, early: pending === speculation });
@@ -526,9 +598,11 @@ export function useVoiceSession({
       });
     partsRef.current = [...partsRef.current, recording.stopRaw()];
     const mark = phraseRef.current?.mark() ?? null;
+    const manual = manualRef.current;
     const speculation = Promise.all(partsRef.current)
       .then(joinRecordings)
-      .then((r) => (mark ? { ...r, phrase: mark } : r));
+      .then((r) => (mark ? { ...r, phrase: mark } : r))
+      .then((r) => (manual ? { ...r, manual: true } : r));
     speculationRef.current = speculation;
     voiceLog('speech_paused', { turnId });
     void speculation
@@ -546,7 +620,7 @@ export function useVoiceSession({
   }, []);
 
   const beginCandidate = useCallback(
-    (now: number, expectedState: 'listening' | 'ai_speaking') => {
+    (now: number, expectedState: 'listening' | 'ai_speaking' | 'user_speaking') => {
       if (candidateSinceRef.current || !streamRef.current) return;
       candidateSinceRef.current = now;
       candidateLastVoiceAtRef.current = now;
@@ -578,19 +652,19 @@ export function useVoiceSession({
 
   /** The caller talked over the agent: their phrase is now being captured, the agent stops. */
   const commitBargeIn = useCallback(
-    (rms: number) => {
+    (rms: number, extra?: Partial<VoiceDebugEvent>) => {
       speechStartedAtRef.current = candidateSinceRef.current;
       lastVoiceAtRef.current = performance.now();
       transition('user_speaking');
-      debug('barge_in', { level: rms });
+      debug('barge_in', { level: rms, stage: 'confirmed', ...extra });
       onBargeInRef.current?.();
     },
     [debug, transition],
   );
 
   /**
-   * Someone talks over the agent: turn it down, wait until VERIFY_AFTER_MS of the interruption is
-   * recorded, and ask the server whose voice it is. Only a confident "other" keeps the agent going.
+   * Someone talks over the agent (stage A): turn it down, record until VERIFY_AFTER_MS of the
+   * interruption is there, and ask the server whose voice it is (stage B, `interruptionOutcome`).
    */
   const startBargeInCheck = useCallback(
     (rms: number) => {
@@ -598,34 +672,51 @@ export function useVoiceSession({
       const since = candidateSinceRef.current;
       pendingVerifyRef.current = { id };
       onBargeInPendingRef.current?.(true);
-      debug('barge_in_check', { level: rms });
+      debug('barge_in_check', { level: rms, stage: 'tentative' });
       const current = () => pendingVerifyRef.current?.id === id && stateRef.current === 'ai_speaking';
-      setTimeout(
-        async () => {
-          if (!current()) return;
-          const wav = await recordingRef.current?.peek().catch(() => null);
-          let verdict: BargeInVerdict = 'unknown';
-          const ask = verifyBargeInRef.current;
-          if (wav && ask && current()) {
-            verdict = await Promise.race([
-              ask(wav).catch((): BargeInVerdict => 'unknown'),
-              new Promise<BargeInVerdict>((resolve) => setTimeout(() => resolve('unknown'), VERIFY_TIMEOUT_MS)),
-            ]);
-          }
-          if (!current()) return;
-          pendingVerifyRef.current = null;
-          voiceLog('barge_in_verdict', { verdict, turnId: ledgerRef.current.currentId });
-          if (verdict === 'other') {
-            notCallerUntilRef.current = performance.now() + NOT_CALLER_COOLDOWN_MS;
-            debug('rejected', { reason: 'not_the_caller', level: rms });
-            onBargeInPendingRef.current?.(false);
-            clearCandidate();
-            return;
-          }
-          commitBargeIn(rms);
-        },
-        Math.max(0, VERIFY_AFTER_MS - (performance.now() - since)),
-      );
+      const ask = async (extended: boolean) => {
+        if (!current()) return;
+        const wav = await recordingRef.current?.peek().catch(() => null);
+        let check: BargeInCheck = { verdict: 'unknown', reason: 'no_audio' };
+        const verify = verifyBargeInRef.current;
+        if (wav && verify && current()) {
+          const answer = await Promise.race([
+            verify(wav).catch((): BargeInCheck => ({ verdict: 'unknown', reason: 'failed' })),
+            new Promise<BargeInCheck>((resolve) =>
+              setTimeout(() => resolve({ verdict: 'unknown', reason: 'timeout' }), VERIFY_TIMEOUT_MS),
+            ),
+          ]);
+          check = typeof answer === 'string' ? { verdict: answer } : answer;
+        }
+        if (!current()) return;
+        const atCallerLevel = candidateAtLevelRef.current;
+        const outcome = interruptionOutcome(check, { atCallerLevel, extended });
+        voiceLog('barge_in_verdict', { ...check, outcome, atCallerLevel, turnId: ledgerRef.current.currentId });
+        if (outcome === 'extend') {
+          debug('barge_in_check', { level: rms, stage: 'tentative', verdict: check.verdict, note: 'too short: one more look' });
+          setTimeout(() => void ask(true), VERIFY_EXTEND_MS);
+          return;
+        }
+        pendingVerifyRef.current = null;
+        const latencyMs = Math.round(performance.now() - since);
+        if (outcome === 'reject') {
+          notCallerUntilRef.current = performance.now() + NOT_CALLER_COOLDOWN_MS;
+          debug('false_interruption', {
+            reason: check.verdict === 'other' ? 'not_the_caller' : 'unverified_quiet_interruption',
+            stage: 'rejected',
+            verdict: check.verdict,
+            note: check.reason,
+            latencyMs,
+            level: rms,
+          });
+          // The agent goes on at full volume; nothing of this voice becomes a turn.
+          onBargeInPendingRef.current?.(false);
+          clearCandidate();
+          return;
+        }
+        commitBargeIn(rms, { verdict: check.verdict, note: check.reason, latencyMs });
+      };
+      setTimeout(() => void ask(false), Math.max(0, VERIFY_AFTER_MS - (performance.now() - since)));
     },
     [clearCandidate, commitBargeIn, debug],
   );
@@ -676,55 +767,77 @@ export function useVoiceSession({
           predictedEcho * ECHO_MARGIN,
           inTail ? lastAiThresholdRef.current : 0,
         );
-        // Before the caller has made a turn (guarded start): a phrase must stand out of the room.
-        const bar = speaker.startThreshold(threshold, noiseFloorRef.current);
-        const loudEnough = rms >= bar;
-        if (rms >= threshold && !loudEnough) debug('rejected', { reason: 'first_phrase_bar', level: rms });
-        // Loud enough to be speech, but far quieter than the caller's own voice: someone else.
-        const primary = loudEnough && speaker.allowsStart(rms);
-        if (loudEnough && !primary) debug('rejected', { reason: 'below_primary_level', level: rms });
-        // After loud non-speech was rejected, a new candidate needs the model to hear speech first.
-        const coolingDown = !!neural && now < notSpeechUntilRef.current && !neural.speech.isSpeech;
-        if (primary && !coolingDown) {
-          quietSinceRef.current = now;
-          if (!candidateSinceRef.current) {
-            // The recorder starts on the first loud frame, so the word's onset is kept.
-            beginCandidate(now, 'listening');
-          } else {
-            candidateLastVoiceAtRef.current = now;
-          }
-          // Loud is not enough: the neural VAD must have heard speech during the candidate.
-          const confirmed = !neural || neural.speech.speechSince(candidateSinceRef.current - 100);
-          if (neural && !confirmed && candidateSinceRef.current && now - candidateSinceRef.current > UNCONFIRMED_MS) {
-            clearCandidate();
-            notSpeechUntilRef.current = now + NOT_SPEECH_COOLDOWN_MS;
-            debug('rejected', { reason: 'not_speech', level: rms });
-          } else if (
-            candidateSinceRef.current &&
-            confirmed &&
-            now - candidateSinceRef.current >= MIN_SPEECH_MS &&
-            recordingRef.current
-          ) {
-            speechStartedAtRef.current = candidateSinceRef.current;
-            lastVoiceAtRef.current = now;
-            transition('user_speaking');
-            debug('accepted', { level: rms });
-            voiceLog('speech_started', { turnId: ledgerRef.current.currentId });
-          }
-        } else if (candidateSinceRef.current && now - candidateLastVoiceAtRef.current > 120) {
-          const heardSpeech = !!neural && neural.speech.speechSince(candidateSinceRef.current - 100);
-          clearCandidate();
-          debug('rejected', { reason: neural && !heardSpeech ? 'not_speech' : 'too_short', level: rms });
-        } else {
-          // The room's level, from quiet moments only: louder sound fed in here (the caller's own
-          // words, as Q7 did) raises the bar until the caller is no longer heard.
-          // (Below the usual bar, not the guarded start's higher one: a quiet caller is not room noise.)
-          if (!inTail && rms < threshold) {
+        if (!handsFreeRef.current) {
+          // AWAITING_FIRST_USER (tap to speak): the mic starts no turn and teaches nothing; the room's
+          // level is still learned from its quiet moments.
+          if (rms >= threshold && (!neural || neural.speech.isSpeech)) {
+            debug('rejected', { reason: 'awaiting_first_user', level: rms });
+          } else if (!inTail && rms < threshold) {
             noiseFloorRef.current = noiseFloorRef.current * 0.98 + Math.min(rms, 0.04) * 0.02;
           }
-          if (!candidateSinceRef.current && now - quietSinceRef.current >= QUIET_NOTICE_MS) {
+        } else {
+          // Before the caller has made a turn (guarded start): a phrase must stand out of the room.
+          const bar = speaker.startThreshold(threshold, noiseFloorRef.current);
+          const loudEnough = rms >= bar;
+          if (rms >= threshold && !loudEnough) debug('rejected', { reason: 'first_phrase_bar', level: rms });
+          // Loud enough to be speech, but far quieter than the caller's own voice: someone else, unless
+          // the neural VAD hears speech and the server will check the voice (a quiet caller is kept).
+          const admit = loudEnough
+            ? speaker.admitStart(rms, {
+                serverChecksVoice: serverChecksVoiceRef.current,
+                isSpeech: !!neural?.speech.isSpeech,
+              })
+            : 'no';
+          const primary = admit !== 'no';
+          if (loudEnough && !primary) debug('rejected', { reason: 'below_primary_level', level: rms });
+          // After loud non-speech was rejected, a new candidate needs the model to hear speech first.
+          const coolingDown = !!neural && now < notSpeechUntilRef.current && !neural.speech.isSpeech;
+          if (primary && !coolingDown) {
             quietSinceRef.current = now;
-            onListeningQuietRef.current?.();
+            if (!candidateSinceRef.current) {
+              // The recorder starts on the first loud frame, so the word's onset is kept.
+              beginCandidate(now, 'listening');
+            } else {
+              candidateLastVoiceAtRef.current = now;
+            }
+            if (admit === 'yes') candidateAtLevelRef.current = true;
+            notePhraseLevel(rms);
+            // Loud is not enough: the neural VAD must have heard speech during the candidate.
+            const confirmed = !neural || neural.speech.speechSince(candidateSinceRef.current - 100);
+            if (neural && !confirmed && candidateSinceRef.current && now - candidateSinceRef.current > UNCONFIRMED_MS) {
+              clearCandidate();
+              notSpeechUntilRef.current = now + NOT_SPEECH_COOLDOWN_MS;
+              debug('rejected', { reason: 'not_speech', level: rms });
+            } else if (
+              candidateSinceRef.current &&
+              confirmed &&
+              now - candidateSinceRef.current >= MIN_SPEECH_MS &&
+              recordingRef.current
+            ) {
+              speechStartedAtRef.current = candidateSinceRef.current;
+              lastVoiceAtRef.current = now;
+              transition('user_speaking');
+              debug('accepted', {
+                level: rms,
+                note: candidateAtLevelRef.current ? undefined : 'quiet: the server checks the voice',
+              });
+              voiceLog('speech_started', { turnId: ledgerRef.current.currentId });
+            }
+          } else if (candidateSinceRef.current && now - candidateLastVoiceAtRef.current > 120) {
+            const heardSpeech = !!neural && neural.speech.speechSince(candidateSinceRef.current - 100);
+            clearCandidate();
+            debug('rejected', { reason: neural && !heardSpeech ? 'not_speech' : 'too_short', level: rms });
+          } else {
+            // The room's level, from quiet moments only: louder sound fed in here (the caller's own
+            // words, as Q7 did) raises the bar until the caller is no longer heard.
+            // (Below the usual bar, not the guarded start's higher one: a quiet caller is not room noise.)
+            if (!inTail && rms < threshold) {
+              noiseFloorRef.current = noiseFloorRef.current * 0.98 + Math.min(rms, 0.04) * 0.02;
+            }
+            if (!candidateSinceRef.current && now - quietSinceRef.current >= QUIET_NOTICE_MS) {
+              quietSinceRef.current = now;
+              onListeningQuietRef.current?.();
+            }
           }
         }
       }
@@ -752,7 +865,16 @@ export function useVoiceSession({
         // An interruption must be loud enough and clearly the caller (not a quieter voice in the
         // room); a click or thump is too short to add up to BARGE_IN_SPEECH_MS.
         const loudEnough = bargeInAllowedRef.current && rms >= threshold;
-        const primary = loudEnough && speaker.allowsBargeIn(rms);
+        const atLevel = loudEnough && speaker.allowsBargeIn(rms);
+        // Quieter than the caller: still checked by the server's voice check when there is one (stage B
+        // then needs the caller's voice; an unknown verdict without the caller's level lets the agent go on).
+        const quietCheck =
+          loudEnough &&
+          !atLevel &&
+          serverChecksVoiceRef.current &&
+          !!verifyBargeInRef.current &&
+          !!neural?.speech.isSpeech;
+        const primary = atLevel || quietCheck;
         // Speech by the neural VAD when it runs; without it, loud sound at the caller's level counts
         // (a click or thump is too short to add up to BARGE_IN_SPEECH_MS).
         const voiceLike = primary && (neural ? neural.speech.isSpeech : true);
@@ -760,6 +882,9 @@ export function useVoiceSession({
         else if (primary && !voiceLike) debug('rejected', { reason: 'not_speech', level: rms });
         if (!bargeInAllowedRef.current) {
           // The browser's own voice: no echo reference and no cancellation, so no interruptions.
+        } else if (primary && !handsFreeRef.current) {
+          // Tap-to-speak mode before the caller's voice is enrolled: nothing interrupts the agent.
+          if (voiceLike) debug('rejected', { reason: 'awaiting_first_user', level: rms });
         } else if (primary && !speaker.interruptionsOpen()) {
           // The agent's opening, before the caller has said anything (guarded start): room talk
           // here must not cut it off and become the call's first phrase.
@@ -771,6 +896,8 @@ export function useVoiceSession({
           // Recording starts on the first loud frame (the interruption's first word is kept) ...
           if (!candidateSinceRef.current) beginCandidate(now, 'ai_speaking');
           else candidateLastVoiceAtRef.current = now;
+          if (atLevel) candidateAtLevelRef.current = true;
+          if (voiceLike) notePhraseLevel(rms);
           // ... but only time that is actually speech counts toward interrupting the agent.
           if (voiceLike) voicedMsRef.current += frameMs;
           if (
@@ -806,8 +933,17 @@ export function useVoiceSession({
       // longer holds the turn open); without it: energy above the release threshold.
       const heard = neural ? neural.speech.isSpeech : rms >= threshold * RELEASE_RATIO;
       // Going on after a pause must sound like the caller, not a quieter voice in the room:
-      // otherwise background talk in the end-of-phrase silence is glued onto their phrase.
-      if (heard && speaker.allowsContinue(rms)) {
+      // otherwise background talk in the end-of-phrase silence is glued onto their phrase. Where the
+      // server checks the voice, the phrase may also go on at its OWN speaker's level (a caller who
+      // speaks quietly is otherwise cut off after their first words); a voice quieter than the person
+      // speaking still cannot extend it.
+      const ownLevel =
+        serverChecksVoiceRef.current &&
+        phraseLevelRef.current > 0 &&
+        rms >= phraseLevelRef.current * gateRef.current.continueRatio;
+      if (heard && (speaker.allowsContinue(rms) || ownLevel)) {
+        notePhraseLevel(rms);
+        manualHeardRef.current = true;
         lastVoiceAtRef.current = now;
         if (speculationRef.current) {
           // They went on: the offered utterance is stale; the fresh recorder
@@ -821,7 +957,14 @@ export function useVoiceSession({
       const quiet = now - lastVoiceAtRef.current;
       // Never shorter than the early pause plus a little: the speculative STT must get its chance.
       const endAfter = Math.max(EARLY_SILENCE_MS + 100, silenceTimeoutRef.current?.() ?? SILENCE_TIMEOUT_MS);
-      if (quiet >= endAfter) finalizeUtterance('silence');
+      if (manualRef.current && !manualHeardRef.current) {
+        // Tapped, not spoken yet: wait for the first words; nothing at all is not a turn.
+        if (quiet >= MANUAL_START_WAIT_MS) {
+          clearCandidate();
+          transition('listening');
+          debug('rejected', { reason: 'too_short', note: 'tapped, but no speech' });
+        }
+      } else if (quiet >= endAfter) finalizeUtterance('silence');
       else if (now - speechStartedAtRef.current >= MAX_UTTERANCE_MS) finalizeUtterance('maximum');
       else if (quiet >= EARLY_SILENCE_MS && onSpeculateRef.current && !speculationRef.current) speculate();
     }
@@ -891,6 +1034,7 @@ export function useVoiceSession({
     cleanup(true);
     // A new call may be another person, mic or distance: learn their level afresh.
     speakerRef.current?.reset();
+    finalizedCountRef.current = 0;
     startingRef.current = true;
     const generation = generationRef.current;
     voiceLog('session_started');
@@ -1057,6 +1201,10 @@ export function useVoiceSession({
   const getTurnId = useCallback(() => ledgerRef.current.currentId, []);
   /** The caller's learned speech level (0 until their first turn). */
   const getSpeakerReference = useCallback(() => speakerRef.current?.reference() ?? 0, []);
+  /** The server's verdict on the last phrase: learn its level, forget it, or start the level over from it. */
+  const settleSpeakerLevel = useCallback((action: 'commit' | 'discard' | 'restart') => {
+    speakerRef.current?.settle(action);
+  }, []);
   /** Which VAD decides right now, and the latest speech probability (debug view). */
   const getVadSnapshot = useCallback(
     (): NeuralVadSnapshot =>
@@ -1065,6 +1213,38 @@ export function useVoiceSession({
   );
 
   useEffect(() => () => cleanup(false), [cleanup]);
+
+  /**
+   * "Tap to speak": the caller starts a phrase on purpose. Recording starts now (with the pre-roll),
+   * the phrase ends on the usual silence after their words, or at `endManualTurn`, and reaches
+   * `onUtterance` with `manual: true`. Only while listening. True when started.
+   */
+  const startManualTurn = useCallback((): boolean => {
+    if (!activeRef.current || stateRef.current !== 'listening' || candidateSinceRef.current) return false;
+    const now = performance.now();
+    beginCandidate(now, 'user_speaking');
+    manualRef.current = true;
+    manualHeardRef.current = false;
+    candidateAtLevelRef.current = true;
+    speechStartedAtRef.current = now;
+    lastVoiceAtRef.current = now;
+    transition('user_speaking');
+    debug('manual_turn', { note: handsFreeRef.current ? 'tap to speak' : 'first turn: tap to speak' });
+    voiceLog('manual_turn', { turnId: ledgerRef.current.currentId });
+    return true;
+  }, [beginCandidate, debug, transition]);
+
+  /** The caller tapped "done": their tapped phrase ends now. */
+  const endManualTurn = useCallback((): boolean => {
+    if (stateRef.current !== 'user_speaking' || !manualRef.current || isFinalizingRef.current) return false;
+    if (!manualHeardRef.current) {
+      clearCandidate();
+      transition('listening');
+      return false;
+    }
+    finalizeUtterance('manual');
+    return true;
+  }, [clearCandidate, finalizeUtterance, transition]);
 
   /**
    * L3: the end-of-turn model is sure the caller has finished. The phrase ends now instead of after the
@@ -1079,6 +1259,8 @@ export function useVoiceSession({
 
   return {
     endPhraseNow,
+    startManualTurn,
+    endManualTurn,
     voiceState,
     level,
     error,
@@ -1094,5 +1276,6 @@ export function useVoiceSession({
     getTurnId,
     getSpeakerReference,
     getVadSnapshot,
+    settleSpeakerLevel,
   };
 }

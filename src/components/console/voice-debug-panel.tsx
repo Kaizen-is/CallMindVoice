@@ -4,19 +4,21 @@ import { useEffect, useRef, useState } from 'react';
 import { Card } from '@/components/ui/primitives';
 import type { TurnPhase, VoiceDebugEvent } from '@/lib/voice/turn-gate';
 import type { NeuralVadSnapshot } from '@/lib/voice/neural-vad';
-import type { IsolationReport, SpeakerCheck } from '@/lib/demo-shared';
+import type { AcceptanceReport, IsolationReport, SpeakerCheck } from '@/lib/demo-shared';
 
 /**
  * Live voice debugging for the Playground (developer view, off by default):
- * the turn phase, mic level, the caller's learned level, and every recent
- * accept/reject decision with its reason. Holds no audio and no transcript.
+ * the turn phase, mic level, the caller's learned level, every recent browser
+ * decision with its reason (Silero probability, interruption stage and latency),
+ * and the server's decision on the last phrase with the evidence of each gate
+ * (backend/app/audio/acceptance.py). Holds no audio, no transcript and no voiceprint.
  *
  * Turned on with `?voiceDebug=1` in the URL (remembered in this browser) and
  * off with `?voiceDebug=0`.
  */
 
 const KEY = 'callmind.voiceDebug';
-const MAX_EVENTS = 14;
+const MAX_EVENTS = 24;
 
 export function useVoiceDebugEnabled(): boolean {
   const [on, setOn] = useState(false);
@@ -56,6 +58,8 @@ export function useVoiceDebugLog(enabled: boolean) {
 
 const PHASE_TONE: Record<TurnPhase, string> = {
   idle: 'bg-surface-2 text-ink-3',
+  greeting: 'bg-info-soft text-info',
+  awaiting_first_user: 'bg-warning-soft text-warning',
   listening: 'bg-success-soft text-success',
   capturing: 'bg-brand-soft text-brand',
   finalizing: 'bg-brand-soft text-brand',
@@ -78,6 +82,71 @@ function isolationText(on: boolean | null, last: IsolationReport | null): string
   return `${how} · ${last.continued ? 'call state' : 'first phrase'} · ${db(last.levelInDb)} → ${db(last.levelOutDb)} dB${below}${verdict}`;
 }
 
+const DECISION_TONE: Record<AcceptanceReport['decision'], string> = {
+  accept: 'bg-success-soft text-success',
+  reject: 'bg-danger-soft text-danger',
+  uncertain: 'bg-warning-soft text-warning',
+};
+
+/** The server's decision on the last phrase, gate by gate. */
+function AcceptanceBlock({ report }: { report: AcceptanceReport | null }) {
+  if (!report) {
+    return (
+      <div className="mt-3 rounded-[10px] bg-surface-2 p-2.5 text-[12px] text-ink-3">
+        Server decision: no phrase yet (or no checks on).
+      </div>
+    );
+  }
+  const { isolation, voice, voiceIsolated, speaker } = report.gates;
+  const score = (v: number | null | undefined) => (v === null || v === undefined ? '—' : v.toFixed(2));
+  const rows: [string, string][] = [];
+  if (isolation) {
+    rows.push([
+      'isolation',
+      isolation.status === 'off'
+        ? 'off'
+        : `${isolation.status}${isolation.belowCallerDb == null ? '' : ` · ${isolation.belowCallerDb.toFixed(0)} dB below caller`}${isolation.suppressed ? ' · suppressed' : ''}`,
+    ]);
+  }
+  if (voice) rows.push(['voice (as recorded)', `${voice.verdict} ${score(voice.score)} · ${voice.reason}`]);
+  if (voiceIsolated) rows.push(['voice (isolated)', `${voiceIsolated.verdict} ${score(voiceIsolated.score)} · ${voiceIsolated.reason}`]);
+  if (speaker) {
+    rows.push([
+      'speaker',
+      `${speaker.verdict} ${score(speaker.score)} / ${speaker.threshold.toFixed(2)} · voiceprint ${speaker.reference}`,
+    ]);
+  }
+  return (
+    <div className="mt-3 rounded-[10px] bg-surface-2 p-2.5 text-[12px]">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-medium text-ink">Server decision</span>
+        <span className={`rounded-full px-2 py-0.5 font-mono text-[10.5px] font-semibold ${DECISION_TONE[report.decision]}`}>
+          {report.decision.toUpperCase()} · {report.action}
+        </span>
+      </div>
+      <div className="mt-1 font-mono text-ink-2">
+        {report.reason} · {report.ms.toFixed(0)} ms
+      </div>
+      <dl className="mt-1 space-y-0.5">
+        {rows.map(([k, v]) => (
+          <div key={k} className="flex justify-between gap-2">
+            <dt className="text-ink-3">{k}</dt>
+            <dd className="text-right font-mono text-ink">{v}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  );
+}
+
+function eventTone(e: VoiceDebugEvent): string {
+  if (e.kind === 'rejected' || e.kind === 'false_interruption') return 'text-danger';
+  if (e.kind === 'accepted' || e.kind === 'barge_in' || e.kind === 'manual_turn') return 'text-success';
+  if (e.kind === 'enrollment' || e.kind === 'decision') return e.stage === 'rejected' ? 'text-danger' : 'text-info';
+  if (e.kind === 'barge_in_check') return 'text-warning';
+  return 'text-ink-2';
+}
+
 export function VoiceDebugPanel({
   events,
   getPhase,
@@ -88,6 +157,7 @@ export function VoiceDebugPanel({
   speakerCheck,
   isolationOn = null,
   isolation = null,
+  acceptance = null,
 }: {
   events: VoiceDebugEvent[];
   getPhase: () => TurnPhase;
@@ -101,6 +171,8 @@ export function VoiceDebugPanel({
   isolationOn?: boolean | null;
   /** What isolation did on the last phrase. */
   isolation?: IsolationReport | null;
+  /** The server's acceptance decision on the last phrase. */
+  acceptance?: AcceptanceReport | null;
 }) {
   const [, tick] = useState(0);
   useEffect(() => {
@@ -138,7 +210,9 @@ export function VoiceDebugPanel({
         <div className="flex items-center justify-between gap-2">
           <span className="font-medium text-ink">Speaker check</span>
           <span className="font-mono text-ink-2">
-            {speakerCheck ? speakerCheck.status : 'off / no phrase yet'}
+            {speakerCheck
+              ? `${speakerCheck.status}${speakerCheck.verdict ? ` · ${speakerCheck.verdict}` : ''}${speakerCheck.reference ? ` · voiceprint ${speakerCheck.reference}` : ''}`
+              : 'off / no phrase yet'}
           </span>
         </div>
         {speakerCheck && speakerCheck.pieces.length > 0 && (
@@ -161,16 +235,22 @@ export function VoiceDebugPanel({
           </>
         )}
       </div>
-      <ul className="mt-3 max-h-56 space-y-0.5 overflow-y-auto font-mono text-[11px]">
+      <AcceptanceBlock report={acceptance} />
+      <ul className="mt-3 max-h-72 space-y-0.5 overflow-y-auto font-mono text-[11px]">
         {events.map((e, i) => (
           <li key={`${e.at}-${i}`} className="flex justify-between gap-2">
-            <span className={e.kind === 'rejected' ? 'text-danger' : e.kind === 'accepted' ? 'text-success' : 'text-ink-2'}>
+            <span className={eventTone(e)}>
               {e.kind}
+              {e.stage ? ` [${e.stage}]` : ''}
               {e.reason ? `: ${e.reason}` : ''}
+              {e.verdict ? ` · ${e.verdict}` : ''}
+              {e.note ? ` · ${e.note}` : ''}
+              {e.latencyMs !== undefined ? ` · ${e.latencyMs} ms` : ''}
             </span>
-            <span className="text-ink-3">
+            <span className="shrink-0 text-ink-3">
               #{e.turnId} {e.phase}
               {e.level !== undefined ? ` ${e.level.toFixed(3)}` : ''}
+              {e.prob !== undefined ? ` p=${e.prob.toFixed(2)}` : ''}
             </span>
           </li>
         ))}

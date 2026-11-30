@@ -22,7 +22,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.datastructures import UploadFile
 
-from app.audio import callstate, live_isolation, speaker
+from app.audio import acceptance, callstate, live_isolation, speaker
 from app.audio import isolation as iso
 from app.audio.dsp import to_wav
 from app.audio.pipeline import live_options, voice_filter_on
@@ -87,6 +87,16 @@ def _phrase(form) -> tuple[int, int] | None:  # noqa: ANN001
     except ValueError:
         return None
     return (seq, samples) if seq >= 0 and samples > 0 else None
+
+
+def _cue(form) -> acceptance.Cue:  # noqa: ANN001
+    """What the page says about the phrase: tap-to-speak mode, a tapped phrase, an enrollment."""
+    first = _string(form.get("firstTurn"))
+    return acceptance.Cue(
+        first_turn="tap" if first == "tap" else "hands_free",
+        deliberate=_string(form.get("deliberate")) == "1",
+        enroll=_string(form.get("enroll")) == "1",
+    )
 
 
 def _string(value: object) -> str:
@@ -202,7 +212,8 @@ async def turn_core(form, session: Session, prefetch: bool) -> Response | Callab
                 begin(uzbek_numbers_to_digits(streamed))
             else:
                 words = recognition_words(tenant_id, saved)
-                prefetch_heard(call_id, wav, lang, stt, words, _phrase(form), then=begin)
+                with acceptance.using(_cue(form)):  # follows the prefetch task
+                    prefetch_heard(call_id, wav, lang, stt, words, _phrase(form), then=begin)
         return Response(status_code=202)
     if not claim_call(call_id):
         return _error("busy_call", 409)
@@ -230,11 +241,12 @@ async def turn_core(form, session: Session, prefetch: bool) -> Response | Callab
 
         try:
             try:
-                heard = (
-                    {"text": uzbek_numbers_to_digits(streamed), "engine": "local", "language": lang}
-                    if streamed
-                    else await heard_in(call_id, wav, lang, stt, recognition_words(tenant_id, saved), _phrase(form))
-                )
+                if streamed:
+                    heard = {"text": uzbek_numbers_to_digits(streamed), "engine": "local", "language": lang}
+                else:
+                    with acceptance.using(_cue(form)):
+                        words = recognition_words(tenant_id, saved)
+                        heard = await heard_in(call_id, wav, lang, stt, words, _phrase(form))
             except Exception as err:  # noqa: BLE001
                 # The recogniser failed (down, unreachable, bad key): say so plainly, so the page
                 # can tell the caller which part broke.
@@ -247,12 +259,14 @@ async def turn_core(form, session: Session, prefetch: bool) -> Response | Callab
             early = take_early(call_id)
             checked = speaker_decision(call_id) if not streamed else None
             isolated = iso.last_turn(call_id) if not streamed and _isolation_on() else None
+            decided = acceptance.last(call_id) if not streamed else None
             send(
                 {
                     "t": "heard",
                     "text": heard["text"],
                     **({"speaker": checked.as_json()} if checked else {}),
                     **({"isolation": isolated} if isolated else {}),
+                    **({"acceptance": decided.as_json()} if decided else {}),
                 }
             )
             if heard["text"]:
@@ -419,13 +433,23 @@ async def _whose_voice(call_id: str, raw: bytes) -> speaker.Verdict:
         if stage.status == "ran":
             isolated = to_wav(out, iso.RATE)
     verdict = await asyncio.to_thread(speaker.verify, call_id, isolated if isolated is not None else raw)
-    if isolated is not None and verdict.reason == "too_short":
-        # Isolation left (almost) nothing of a voice that is clearly there: a voice further away
-        # than the caller, so not them.
+    if isolated is not None and verdict.verdict != "caller":
+        # As for a turn (app/audio/pipeline.py): isolation can bury a caller who speaks quietly, so
+        # the voice as recorded is asked too; it must clearly be theirs (the full threshold).
         before = await asyncio.to_thread(speaker.verify, call_id, raw)
-        if before.speech_ms >= speaker.VERIFY_MIN_SPEECH_MS:
-            verdict = speaker.Verdict(
-                "other", before.score, "removed_by_isolation", before.speech_ms, verdict.ms + before.ms
+        if before.verdict == "caller" and before.score is not None and before.score >= speaker.threshold():
+            ms = verdict.ms + before.ms
+            return speaker.Verdict("caller", before.score, "caller_as_recorded", before.speech_ms, ms)
+        if verdict.reason == "too_short" and before.speech_ms >= speaker.VERIFY_MIN_SPEECH_MS:
+            # Isolation left (almost) nothing of a voice that is clearly there and is not clearly the
+            # caller's: a voice further away. Only a confirmed voiceprint may call it someone else.
+            confirmed = speaker.reference(call_id) in ("confirmed", "locked")
+            return speaker.Verdict(
+                "other" if confirmed else "unknown",
+                before.score,
+                "removed_by_isolation" if confirmed else "unconfirmed_voiceprint",
+                before.speech_ms,
+                verdict.ms + before.ms,
             )
     return verdict
 
@@ -477,4 +501,5 @@ async def end(request: Request, session: LoggedIn) -> Response:
         speaker.forget(call_id)
         iso.forget(call_id)
         live_isolation.forget(call_id)
+        acceptance.forget(call_id)
     return Response(status_code=204)

@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   endPlaygroundCallAction,
@@ -18,7 +18,7 @@ import { micSupported, type RecordingResult } from '@/lib/audio';
 import {
   SILENCE_TIMEOUT_MS,
   useVoiceSession,
-  type BargeInVerdict,
+  type BargeInCheck,
   type UtteranceTiming,
   type VoiceState,
 } from '@/hooks/use-voice-session';
@@ -33,7 +33,7 @@ import { playTtsStream } from '@/lib/tts-stream';
 import { decodePcm, speakWithBrowser, VoiceOut } from '@/app/demo/voice-out';
 import { IconHandset, IconHangUp } from '@/app/demo/icons';
 import { readCallEvents, type CallEvent, type TurnDetail } from '@/lib/playground-shared';
-import type { IsolationReport, SpeakerCheck } from '@/lib/demo-shared';
+import type { AcceptanceReport, IsolationReport, SpeakerCheck } from '@/lib/demo-shared';
 import { ModelMenu } from '@/components/ui/model-menu';
 import {
   GEMINI_TTS,
@@ -180,6 +180,19 @@ const MS_PER_CHAR = 60;
  * default since 27 Nov 2026: the live words of a cut-in come late or are dropped as the phrase begins,
  * so "stop, stop" timed out as noise and the agent talked on. By default a cut-in stops it at once.
  */
+/**
+ * How the call learns whose voice is the caller's. `tap` (default): after the greeting the agent
+ * waits for the caller to tap "speak" and talk; that phrase, if clean, locks their voice, and only
+ * then does the mic take turns on its own (hands-free). `?firstTurn=auto`: hands-free from the start,
+ * the first voice heard is only a candidate (backend/app/audio/speaker.py): no reliable target cue,
+ * so whose voice it is cannot be guaranteed. Tap is the safe default for noisy rooms.
+ */
+function firstTurnMode(): 'tap' | 'hands_free' {
+  return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('firstTurn') === 'auto'
+    ? 'hands_free'
+    : 'tap';
+}
+
 function pauseThenDecide(): boolean {
   return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('pauseDecide') === '1';
 }
@@ -454,8 +467,21 @@ export function Playground({
   /** The server's voice isolation in this call (null: no call yet) and what it did on the last phrase. */
   const [isolationOn, setIsolationOn] = useState<boolean | null>(null);
   const [isolation, setIsolation] = useState<IsolationReport | null>(null);
+  /** The server's acceptance decision on the last phrase (accept / reject / uncertain, and why). */
+  const [acceptance, setAcceptance] = useState<AcceptanceReport | null>(null);
   /** The server learned this call's caller (it forgets them at hang-up): interruptions can be checked. */
   const [voiceprintReady, setVoiceprintReady] = useState(false);
+  /** Tap-to-speak mode: the caller's voice is locked (from a clean tapped phrase): hands-free from now on. */
+  const firstTurn = useMemo(() => firstTurnMode(), []);
+  const [speakerLocked, setSpeakerLocked] = useState(false);
+  /** The caller asked to re-learn their voice: their next tapped phrase enrolls again. */
+  const [relearn, setRelearn] = useState(false);
+  const relearnRef = useRef(false);
+  relearnRef.current = relearn;
+  const speakerLockedRef = useRef(false);
+  speakerLockedRef.current = speakerLocked;
+  /** The phrase being sent was tapped by the caller (set from the recording before the request). */
+  const tappedRef = useRef(false);
   /** One piece of the phrase being spoken, to the server that isolates it as it comes (204: taken). */
   const postPhrasePiece = async (seq: number, offset: number, pcm: Blob): Promise<boolean> => {
     const id = callIdRef.current;
@@ -468,14 +494,15 @@ export function Playground({
     const res = await fetch(callApi('/playground/listen'), { method: 'POST', body: form }).catch(() => null);
     return res?.status === 204;
   };
-  const verifyInterruption = async (wav: Blob): Promise<BargeInVerdict> => {
+  const verifyInterruption = async (wav: Blob): Promise<BargeInCheck> => {
     const form = new FormData();
     form.append('audio', wav, 'interruption.wav');
     form.append('callId', callIdRef.current ?? '');
     const res = await fetch(callApi('/playground/verify'), { method: 'POST', body: form });
-    if (!res.ok) return 'unknown';
-    const body = (await res.json().catch(() => ({}))) as { verdict?: BargeInVerdict };
-    return body.verdict === 'other' || body.verdict === 'caller' ? body.verdict : 'unknown';
+    if (!res.ok) return { verdict: 'unknown', reason: `http_${res.status}` };
+    const body = (await res.json().catch(() => ({}))) as Partial<BargeInCheck>;
+    const verdict = body.verdict === 'other' || body.verdict === 'caller' ? body.verdict : 'unknown';
+    return { verdict, reason: body.reason, score: body.score ?? null };
   };
 
   const {
@@ -495,6 +522,9 @@ export function Playground({
     getSpeakerReference,
     getVadSnapshot,
     endPhraseNow,
+    settleSpeakerLevel,
+    startManualTurn,
+    endManualTurn,
   } = useVoiceSession({
     onUtterance: (recording, _turn, timing) => callUtteranceRef.current(recording, timing),
     onSpeculate: (recording) => callPrefetchRef.current(recording),
@@ -508,6 +538,13 @@ export function Playground({
     // against it before the agent stops: a colleague talking over the agent only turns it down.
     verifyBargeIn: voiceprintReady ? verifyInterruption : undefined,
     onBargeInPending: (pending) => outRef.current?.duck(pending),
+    // The server checks each phrase's voice (voice filter on, a voiceprint learned): a quiet caller is
+    // then sent to that check instead of being dropped for being quiet (backend/app/audio/acceptance.py).
+    serverChecksVoice: voiceprintReady && voiceFilter === true,
+    // ... and the caller's level is learned only from phrases the server took as theirs.
+    levelAwaitsServer: true,
+    // Tap-to-speak mode: until the caller's voice is locked, only their tap starts a turn.
+    handsFree: firstTurn === 'hands_free' || speakerLocked,
     onError: (message) => toast.error(t('play.toast.micTitle', 'Microphone problem'), message),
     // The agent's own voice in the mic is not the caller talking (echo guard).
     getPlaybackLevel: () => outRef.current?.rms() ?? 0,
@@ -547,6 +584,13 @@ export function Playground({
     socket: callSocket,
   });
   liveWordsRef.current = live.connected ? live.text : '';
+  /** The caller's tapped phrase is being recorded (the button reads "Done"). */
+  const [tapping, setTapping] = useState(false);
+  useEffect(() => {
+    if (voiceState !== 'user_speaking') setTapping(false);
+  }, [voiceState]);
+  /** AWAITING_FIRST_USER: tap-to-speak mode and the caller's voice not locked yet. */
+  const awaitingFirst = firstTurn === 'tap' && !speakerLocked;
 
   /* ── talked over (Q7) ───────────────────────────────────────────── */
 
@@ -950,6 +994,12 @@ export function Playground({
     form.append('ttsEngine', ttsEngine);
     form.append('voice', voiceOverride || agent?.voiceId || '');
     if (legacyVoice()) form.append('legacy', '1');
+    // How the server may learn the caller's voice from this phrase (backend/app/audio/acceptance.py).
+    form.append('firstTurn', firstTurn);
+    if (tappedRef.current) {
+      form.append('deliberate', '1');
+      if (!speakerLockedRef.current || relearnRef.current) form.append('enroll', '1');
+    }
     return form;
   };
 
@@ -1011,7 +1061,62 @@ export function Playground({
           heardBack = true;
           setSpeakerCheck(event.speaker ?? null);
           setIsolation(event.isolation ?? null);
+          setAcceptance(event.acceptance ?? null);
+          // The browser learns the caller's level only from phrases the server took as theirs.
+          const decided = event.acceptance;
+          settleSpeakerLevel(
+            !decided
+              ? 'commit'
+              : decided.reason === 'caller_reassigned' || decided.reason === 'enrolled_deliberate'
+                ? 'restart'
+                : decided.action === 'keep' && decided.learns !== false
+                  ? 'commit'
+                  : 'discard',
+          );
           if (event.speaker?.status === 'enrolled' || event.speaker?.status === 'checked') setVoiceprintReady(true);
+          // Tap to speak: the server locked the caller's voice, or says why it could not.
+          if (event.speaker?.reference === 'locked') {
+            if (!speakerLockedRef.current || relearnRef.current) {
+              voiceDebugLog.onDebug?.({
+                at: performance.now(),
+                phase: getVoicePhase(),
+                turnId: getVoiceTurnId(),
+                kind: 'enrollment',
+                stage: 'confirmed',
+                note: `voice locked · ${event.speaker.note ?? ''} · hands-free on`,
+              });
+            }
+            setSpeakerLocked(true);
+            setRelearn(false);
+          } else if (decided?.reason === 'enrollment_failed') {
+            const why = event.speaker?.note ?? 'unknown';
+            voiceDebugLog.onDebug?.({
+              at: performance.now(),
+              phase: getVoicePhase(),
+              turnId: getVoiceTurnId(),
+              kind: 'enrollment',
+              stage: 'rejected',
+              reason: why,
+              note: 'not learned: tap and speak again',
+            });
+            toast.error(
+              t('play.enroll.failTitle', 'Your voice was not learned'),
+              why === 'too_short'
+                ? t('play.enroll.tooShort', 'Tap and speak for a few seconds.')
+                : t('play.enroll.notClean', 'Another voice was mixed in. Tap and speak again, ideally with less noise around.'),
+            );
+          }
+          if (decided) {
+            voiceDebugLog.onDebug?.({
+              at: performance.now(),
+              phase: getVoicePhase(),
+              turnId: getVoiceTurnId(),
+              kind: 'decision',
+              stage: decided.action === 'drop' ? 'rejected' : 'confirmed',
+              reason: decided.reason,
+              note: `${decided.decision}${decided.learns === false ? ' · learns nothing' : ''}`,
+            });
+          }
           live.reset();
           const heard = event.text.trim();
           setMessages((m) =>
@@ -1160,7 +1265,8 @@ export function Playground({
    * answer while the pause lasts. With live words, those words, settled by the model, are the phrase.
    * The turn uses that answer only when its own input is exactly the same (app/engine/early.py).
    */
-  callPrefetchRef.current = ({ wav, durationSec, rms, phrase }) => {
+  callPrefetchRef.current = ({ wav, durationSec, rms, phrase, manual }) => {
+    tappedRef.current = !!manual;
     if (callPhaseRef.current !== 'live' || !callIdRef.current) return;
     const ahead = (body: FormData) => {
       const sock = socketRef.current;
@@ -1191,8 +1297,9 @@ export function Playground({
     ahead(callForm(wav, '', phrase));
   };
 
-  callUtteranceRef.current = async ({ wav, durationSec, rms, phrase }, timing) => {
+  callUtteranceRef.current = async ({ wav, durationSec, rms, phrase, manual }, timing) => {
     const decidedAt = performance.now(); // the silence wait has just ended: the phrase is over
+    tappedRef.current = !!manual;
     if (interruptRef.current) {
       // They stopped before their words decided it (Q7): real words cut the agent off; none, or only
       // "ha"/"mhm", and this was noise or listening — the agent's voice carries on.
@@ -1322,7 +1429,10 @@ export function Playground({
     setVoiceFilter(null);
     setSpeakerCheck(null);
     setVoiceprintReady(false);
+    setSpeakerLocked(false);
+    setRelearn(false);
     setIsolation(null);
+    setAcceptance(null);
     setMuted(false);
     setMicMuted(false);
     setCallPhase('connecting');
@@ -1389,6 +1499,8 @@ export function Playground({
     outRef.current?.tone('hangup');
     setCallPhase('idle');
     setVoiceprintReady(false);
+    setSpeakerLocked(false);
+    setRelearn(false);
     // The transcript stays on screen; the next message or call starts a new chat.
     setCallId(null);
     rememberChat(selectedAgentId, null);
@@ -1890,6 +2002,40 @@ export function Playground({
                         </button>
                       </div>
                     )}
+                    {callPhase === 'live' && !muted && (
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        {voiceState === 'user_speaking' && tapping ? (
+                          <Button size="sm" onClick={() => endManualTurn()}>
+                            {t('play.tap.done', 'Done')}
+                          </Button>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant={awaitingFirst ? 'primary' : 'secondary'}
+                            disabled={voiceState !== 'listening'}
+                            onClick={() => {
+                              if (startManualTurn()) setTapping(true);
+                            }}
+                          >
+                            {relearn
+                              ? t('play.tap.relearn', 'Tap and say a few words to re-learn your voice')
+                              : t('play.tap.speak', 'Tap to speak')}
+                          </Button>
+                        )}
+                        {speakerLocked && firstTurn === 'tap' && !relearn && (
+                          <Button size="sm" variant="ghost" onClick={() => setRelearn(true)}>
+                            {t('play.tap.relearnButton', 'Re-learn my voice')}
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                    {callPhase === 'live' && firstTurn === 'tap' && (
+                      <p className="max-w-[18rem] text-center text-[11.5px] leading-snug text-ink-3">
+                        {speakerLocked
+                          ? t('play.tap.locked', 'Your voice is learned: just talk (hands-free).')
+                          : t('play.tap.waiting', 'The agent waits for you: tap, then speak a few seconds on your own.')}
+                      </p>
+                    )}
                     <p className="max-w-[16rem] text-center text-[12px] leading-snug text-ink-3">
                       {!micReady
                         ? t('play.micHttps', 'Microphone needs localhost or HTTPS — open http://localhost:3000')
@@ -1973,6 +2119,7 @@ export function Playground({
               speakerCheck={speakerCheck}
               isolationOn={isolationOn}
               isolation={isolation}
+              acceptance={acceptance}
             />
           )}
           <Card>

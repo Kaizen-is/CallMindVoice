@@ -22,7 +22,7 @@ import regex as re
 from fastapi.responses import StreamingResponse
 
 from app import background, db
-from app.audio import callstate
+from app.audio import acceptance, callstate
 from app.audio.pipeline import prepare_live, prepare_streamed
 from app.catalog import VOICES
 from app.engine.conversation import agent_target, dialogue, read_call
@@ -538,6 +538,10 @@ Phrase = tuple[int, int]  # a phrase streamed while spoken: (its number in the c
 
 
 def _audio_key(audio: bytes, lang: str, engine: str, phrase: Phrase | None = None) -> str:
+    cue = acceptance.current_cue()
+    if cue != acceptance.Cue():
+        # A tapped or enrolling phrase is decided differently: a prefetch made without it is not reused.
+        engine = f"{engine}:{cue.first_turn}:{int(cue.deliberate)}:{int(cue.enroll)}"
     if phrase is not None:
         # The same streamed phrase up to the same sample: the page sent the phrase of its pause.
         return f"{engine}:{lang}:stream:{phrase[0]}:{phrase[1]}"

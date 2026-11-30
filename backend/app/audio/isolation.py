@@ -155,6 +155,13 @@ def forget(call_id: str) -> None:
         _drop_levels(call_id)
 
 
+def unprime(call_id: str) -> None:
+    """Forget the call's learned state and caller level (not its report): the next phrase primes it again."""
+    with _calls_lock:
+        _calls.pop(call_id, None)
+        _drop_levels(call_id)
+
+
 def reset() -> None:
     with _calls_lock:
         _calls.clear()
@@ -184,7 +191,7 @@ def note(call_id: str, stage: StageResult) -> None:
             while len(_last) > MAX_CALLS:
                 _last.popitem(last=False)
 
-    callstate.change(remember)
+    callstate.report(remember)
 
 
 def last_turn(call_id: str) -> dict | None:

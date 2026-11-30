@@ -16,6 +16,8 @@ export interface RecordingResult {
   encoded?: Blob;
   /** The same phrase as streamed to the server while spoken (src/lib/voice/phrase-stream.ts). */
   phrase?: { seq: number; samples: number };
+  /** The caller started this phrase on purpose ("tap to speak"), not the voice detector. */
+  manual?: boolean;
 }
 
 /** Decoded 16 kHz mono samples, before trimming and normalising. */

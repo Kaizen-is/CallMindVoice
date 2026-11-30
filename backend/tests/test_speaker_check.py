@@ -77,12 +77,45 @@ def test_a_colleague_talking_after_the_caller_is_muted() -> None:
     assert decision.kept_ms > 2500 and decision.muted_ms > 3000
 
 
+def halves(name: str) -> tuple[np.ndarray, np.ndarray]:
+    x = voice(name)
+    return x[: len(x) // 2], x[len(x) // 2 :]
+
+
 def test_a_louder_background_voice_does_not_win() -> None:
     real_model()
-    speaker.check("call2", wav(pause(300), voice("01"), pause(300)))
+    first, again = halves("01")
+    speaker.check("call2", wav(pause(300), first, pause(300)))
+    _, confirm = speaker.check("call2", wav(pause(300), again, pause(300)))
+    assert confirm.verdict == "caller" and confirm.reference == "confirmed"
     out, decision = speaker.check("call2", wav(pause(300), voice("06", gain_db=6), pause(300)))
-    assert decision.status == "checked" and decision.kept_ms == 0
+    assert decision.status == "checked" and decision.kept_ms == 0 and decision.verdict == "other"
     assert is_silent(out)  # nothing for the recogniser to turn into words
+
+
+def test_an_unconfirmed_first_voice_mutes_no_one() -> None:
+    # The call's first voice may be a colleague's: until a later phrase matches it, it mutes nobody.
+    real_model()
+    speaker.check("call5", wav(pause(300), voice("01"), pause(300)))
+    out, decision = speaker.check("call5", wav(pause(300), voice("06", gain_db=6), pause(300)))
+    assert decision.verdict == "uncertain" and decision.reference == "candidate"
+    assert decision.muted_ms == 0 and not is_silent(out)
+
+
+def test_a_colleague_who_spoke_first_is_replaced_by_the_caller() -> None:
+    # Room talk became the first phrase; the caller's next two phrases agree with each other, not
+    # with it: they become the voiceprint, and the colleague is muted from then on.
+    real_model()
+    first, again = halves("04")
+    speaker.check("call6", wav(pause(300), voice("08"), pause(300)))  # the colleague, first
+    _, one = speaker.check("call6", wav(pause(300), first, pause(300)))
+    assert one.verdict == "uncertain" and one.muted_ms == 0
+    _, two = speaker.check("call6", wav(pause(300), again, pause(300)))
+    assert two.verdict == "reassigned" and two.reference == "confirmed" and two.swapped
+    out, three = speaker.check("call6", wav(pause(300), voice("08")[RATE:], pause(300)))
+    assert three.verdict == "other" and is_silent(out)
+    _, four = speaker.check("call6", wav(pause(300), voice("04")[RATE : RATE * 3], pause(300)))
+    assert four.verdict == "caller"
 
 
 def test_the_caller_stays_heard_turn_after_turn() -> None:
@@ -98,10 +131,14 @@ def test_the_caller_stays_heard_turn_after_turn() -> None:
 
 def test_calls_do_not_share_voiceprints() -> None:
     real_model()
-    speaker.check("a", wav(voice("02")))
-    speaker.check("b", wav(voice("07")))
+    for call, name in (("a", "02"), ("b", "07")):
+        first, again = halves(name)
+        speaker.check(call, wav(first))
+        speaker.check(call, wav(again))
     _, on_b = speaker.check("b", wav(voice("02")))
     assert on_b.muted_ms > 0  # 02 is the caller of call a, not of call b
+    speaker.forget("a")
+    assert speaker.reference("a") == "none" and speaker.reference("b") == "confirmed"
 
 
 # ── logic (stand-in voiceprints: the clip's dominant tone frequency) ──
@@ -139,6 +176,7 @@ def test_too_little_speech_keeps_learning() -> None:
 def test_short_pieces_follow_their_neighbour() -> None:
     speaker.set_embedder(fake_embed)
     speaker.check("c", wav(pause(300), tone(200, 2000), pause(300)))
+    speaker.check("c", wav(pause(300), tone(200, 1800), pause(300)))  # confirmed
     _, decision = speaker.check("c", wav(pause(200), tone(700, 1500), pause(700), tone(200, 400), pause(200)))
     kept = [p.kept for p in decision.pieces]
     assert kept == [False, False]  # the short piece follows the judged (muted) one next to it
@@ -191,8 +229,9 @@ def test_live_turns_use_it_only_when_switched_on(monkeypatch) -> None:  # noqa: 
 def test_an_interruption_by_the_caller_goes_through_and_a_colleague_is_held() -> None:
     real_model()
     caller = voice("03")
-    speaker.check("v1", wav(pause(300), caller[: len(caller) // 2], pause(300)))
-    rest = caller[len(caller) // 2 :]
+    speaker.check("v1", wav(pause(300), caller[: len(caller) // 3], pause(300)))
+    speaker.check("v1", wav(pause(300), caller[len(caller) // 3 : 2 * len(caller) // 3], pause(300)))
+    rest = caller[2 * len(caller) // 3 :]
     mine = speaker.verify("v1", wav(rest[:RATE]))
     theirs = speaker.verify("v1", wav(voice("08")[RATE : RATE * 2]))
     assert mine.verdict == "caller", mine.as_json()
@@ -216,6 +255,10 @@ def test_verify_says_unknown_when_it_cannot_tell() -> None:
     speaker.check("v3", wav(pause(300), tone(200, 2000), pause(300)))
     short = speaker.verify("v3", wav(pause(200), tone(700, 300), pause(200)))
     assert short.verdict == "unknown" and short.reason == "too_short"
+    # Against the call's first voice, not confirmed yet: not enough to hold an interruption.
+    unconfirmed = speaker.verify("v3", wav(tone(700, 900)))
+    assert unconfirmed.verdict == "unknown" and unconfirmed.reason == "unconfirmed_voiceprint"
+    speaker.check("v3", wav(pause(300), tone(200, 1800), pause(300)))
     assert speaker.verify("v3", wav(tone(700, 900))).verdict == "other"
 
 

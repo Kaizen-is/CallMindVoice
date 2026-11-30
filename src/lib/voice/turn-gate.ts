@@ -8,16 +8,20 @@
  * (tests/web/turn-gate.test.mjs).
  *
  * What it can and cannot do: it compares sound with the caller's OWN measured
- * speech level and checks that it looks like a voice rather than a click or
- * hiss. A person farther from the mic is quieter than the caller, so most
+ * speech level. A person farther from the mic is quieter than the caller, so most
  * background talk falls below the gate. A background speaker as loud as the
  * caller passes: this is a dominant-speaker heuristic, not speaker
- * identification.
+ * identification. Loudness is therefore only a pre-filter where the server can
+ * check the voice itself (`admitStart`, `interruptionOutcome`): a quiet phrase the
+ * neural VAD hears as speech goes to the server's speaker check instead of being
+ * dropped for being quiet (backend/app/audio/acceptance.py decides).
  */
 
 /** The turn states every component reports in (see docs/audio-pipeline.md). */
 export type TurnPhase =
   | 'idle'
+  | 'greeting' // the agent's opening, before the caller has said anything: nothing interrupts it
+  | 'awaiting_first_user' // tap-to-speak mode: the mic starts no turn until the caller taps (or is enrolled)
   | 'listening'
   | 'capturing'
   | 'finalizing'
@@ -39,6 +43,8 @@ export type RejectReason =
   | 'not_the_caller' // the server's speaker check: this voice is not the call's caller
   | 'before_first_phrase' // the agent's opening: no interruptions before the caller has spoken
   | 'first_phrase_bar' // no caller level learned yet: a first phrase must clearly stand out of the room
+  | 'unverified_quiet_interruption' // the server could not tell whose voice, and it was not at the caller's level
+  | 'awaiting_first_user' // speech before the caller has tapped to speak (tap-to-speak mode): no turn, nothing learned
   | 'muted';
 
 export interface GateConfig {
@@ -108,6 +114,8 @@ export class SpeakerLevel {
   private level = 0;
   private utterances = 0;
   private frames: number[] = [];
+  /** A finished utterance's frames, waiting for the server's verdict on whose voice it was. */
+  private held: number[] | null = null;
 
   private readonly config: GateConfig;
 
@@ -137,6 +145,37 @@ export class SpeakerLevel {
   /** Forget the frames of an utterance that did not become a turn. */
   discardUtterance(): void {
     this.frames = [];
+  }
+
+  /**
+   * The utterance became a turn, but whose voice it was is the server's to say: keep its frames
+   * until `settle`. (A loud colleague's phrase must not become "the caller's level", or the real
+   * caller is then too quiet for the gate.) An utterance still held when the next one is is
+   * committed first, as before the server had a say.
+   */
+  holdUtterance(): void {
+    if (this.held) this.settle('commit');
+    this.held = this.frames;
+    this.frames = [];
+  }
+
+  /**
+   * The server's verdict on the held utterance: `commit` (the caller's, or nothing against it),
+   * `discard` (not the caller: it teaches nothing), `restart` (the server found the caller is not who
+   * it learned first: this utterance is the caller's level from now on).
+   */
+  settle(action: 'commit' | 'discard' | 'restart'): void {
+    const held = this.held;
+    this.held = null;
+    if (!held || action === 'discard') return;
+    if (action === 'restart') {
+      this.level = 0;
+      this.utterances = 0;
+    }
+    const keep = this.frames;
+    this.frames = held;
+    this.commitUtterance();
+    this.frames = keep;
   }
 
   /** The learned level, or 0 while there is none to trust. */
@@ -171,6 +210,16 @@ export class SpeakerLevel {
     return this.config.bargeInBeforeFirstPhrase || this.learned;
   }
 
+  /**
+   * May sound loud enough to be speech start a phrase? `yes` at the caller's level; `server_check`
+   * when it is quieter but the neural VAD hears speech and the server will check the voice (a caller
+   * who speaks quietly is not dropped for it); otherwise `no` (below_primary_level).
+   */
+  admitStart(rms: number, context: { serverChecksVoice: boolean; isSpeech: boolean }): 'yes' | 'server_check' | 'no' {
+    if (this.allowsStart(rms)) return 'yes';
+    return context.serverChecksVoice && context.isSpeech ? 'server_check' : 'no';
+  }
+
   /** The level a new phrase must reach: `base`, raised until the caller's level is learned. */
   startThreshold(base: number, noiseFloor: number): number {
     if (this.learned) return base;
@@ -181,6 +230,7 @@ export class SpeakerLevel {
     this.level = 0;
     this.utterances = 0;
     this.frames = [];
+    this.held = null;
   }
 }
 
@@ -260,17 +310,17 @@ export class TurnLedger {
 /** The hook's coarse state → the shared turn phases. */
 export function phaseOf(
   state: 'idle' | 'listening' | 'user_speaking' | 'processing' | 'ai_speaking' | 'error',
-  context: { inTailGuard?: boolean } = {},
+  context: { inTailGuard?: boolean; greeting?: boolean; awaitingFirstUser?: boolean } = {},
 ): TurnPhase {
   switch (state) {
     case 'listening':
-      return context.inTailGuard ? 'rearming' : 'listening';
+      return context.inTailGuard ? 'rearming' : context.awaitingFirstUser ? 'awaiting_first_user' : 'listening';
     case 'user_speaking':
       return 'capturing';
     case 'processing':
       return 'thinking';
     case 'ai_speaking':
-      return 'speaking';
+      return context.greeting ? 'greeting' : 'speaking';
     default:
       return state;
   }
@@ -281,10 +331,55 @@ export interface VoiceDebugEvent {
   at: number;
   phase: TurnPhase;
   turnId: number;
-  kind: 'phase' | 'accepted' | 'rejected' | 'barge_in' | 'barge_in_check' | 'finalized';
-  reason?: RejectReason | 'silence' | 'maximum' | 'model';
+  kind:
+    | 'phase'
+    | 'accepted'
+    | 'rejected'
+    | 'barge_in'
+    | 'barge_in_check'
+    | 'false_interruption'
+    | 'finalized'
+    | 'manual_turn' // the caller pressed "tap to speak"
+    | 'enrollment' // the server's answer on a tapped first phrase: locked, or why not
+    | 'decision'; // the server's accept / reject / uncertain on a phrase
+  reason?: RejectReason | 'silence' | 'maximum' | 'model' | 'manual' | string;
   level?: number;
   reference?: number;
+  /** Silero's speech probability at the time (absent: the energy VAD decides alone). */
+  prob?: number;
+  /** An interruption's stage: tentative (agent turned down, voice being checked), confirmed, rejected. */
+  stage?: 'tentative' | 'confirmed' | 'rejected';
+  /** The server's verdict on an interruption, and why. */
+  verdict?: BargeInVerdict;
+  note?: string;
+  /** From the interruption's first sound to its decision (ms). */
+  latencyMs?: number;
+}
+
+/** Whose voice an interruption is, as the server judged it (POST /playground/verify). */
+export type BargeInVerdict = 'caller' | 'other' | 'unknown';
+export interface BargeInCheck {
+  verdict: BargeInVerdict;
+  /** too_short | no_voiceprint | unconfirmed_voiceprint | scored | removed_by_isolation | ... */
+  reason?: string;
+  score?: number | null;
+}
+
+/**
+ * Stage B of an interruption (the agent is turned down meanwhile): stop it, let it go on, or record a
+ * little more and ask again. The caller's voice stops it and anyone else's does not. When the server
+ * cannot tell, a voice too short to judge gets one more look; after that the conservative rule is the
+ * dominant-speaker one: an interruption at the caller's own level stops the agent ("stop!" must
+ * work), a quieter one does not (a colleague in the room must not cut the agent off).
+ */
+export function interruptionOutcome(
+  check: BargeInCheck,
+  context: { atCallerLevel: boolean; extended: boolean },
+): 'confirm' | 'reject' | 'extend' {
+  if (check.verdict === 'caller') return 'confirm';
+  if (check.verdict === 'other') return 'reject';
+  if (check.reason === 'too_short' && !context.extended) return 'extend';
+  return context.atCallerLevel ? 'confirm' : 'reject';
 }
 
 /**
