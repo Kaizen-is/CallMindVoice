@@ -44,7 +44,7 @@ export function TtsLab({
   /** Gemini's voices (the Gemini TTS models, through Speko — the same key as ElevenLabs). */
   geminiVoices?: VoiceOpt[];
   history: SpeechTest[];
-  /** Which engines this server can run; `gemini`: Gemini's voices (Google, Speko as the fallback). */
+  /** Which engines this server can run; `gemini`: Gemini's voices (from Google with GEMINI_API_KEY, never Speko). */
   speech: { tts: boolean; eleven: boolean; brb: boolean; gemini?: boolean };
 }) {
   const t = translator(locale);

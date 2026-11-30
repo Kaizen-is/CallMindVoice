@@ -1,7 +1,7 @@
 """
 The TTS layer — port of src/lib/speech/tts.ts. Every voice is rendered here:
 the own TTS server's `generate_v2/stream` (8 kHz s16le as it is generated),
-ElevenLabs through Speko, or Gemini straight from Google (Speko as its fallback).
+ElevenLabs through Speko, or Gemini straight from Google (never through Speko).
 On top of it:
 
 1. A disk cache shared with the TypeScript app: `data/tts-cache/<sha1>.pcm`,
@@ -61,8 +61,8 @@ def _internal_configured() -> bool:
 def tts_engines() -> dict[str, bool]:
     """Which engines this deployment can run (`default` = the own TTS server, `brb` = our model via the VPN)."""
     eleven = speko.speko_configured()
-    # Gemini: Google with GEMINI_API_KEY, or Speko alone (the fallback route) when only it is set.
-    gemini = gemini_speech.gemini_speech_configured() or eleven
+    # Gemini: from Google with GEMINI_API_KEY only (never through Speko).
+    gemini = gemini_speech.gemini_speech_configured()
     return {
         "default": _internal_configured(),
         "brb": brb.brb_configured(),
@@ -223,8 +223,10 @@ async def _raw_engine_pcm(text: str, voice: ResolvedVoice, opts: SynthOptions) -
             async for piece in pieces:
                 yield piece
         return
-    if gemini_speech.is_gemini_tts(engine) and gemini_speech.gemini_speech_configured():
-        sent = False
+    if gemini_speech.is_gemini_tts(engine):
+        # Google only: a refusal (quota, no credit, an outage) is an error, never a Speko render.
+        if not gemini_speech.gemini_speech_configured():
+            raise TtsError("gemini_not_configured", 503)
         try:
             async with aclosing(
                 gemini_speech.gemini_tts_stream(
@@ -232,19 +234,10 @@ async def _raw_engine_pcm(text: str, voice: ResolvedVoice, opts: SynthOptions) -
                 )
             ) as pieces:
                 async for piece in pieces:
-                    sent = True
                     yield piece
-            return
-        except Exception as err:
-            # Refused or unreachable before any audio (the free plan's per-minute limit, an outage):
-            # Speko renders the same model and voice, when it is set up. Audio already out cannot be
-            # redone elsewhere.
-            refused = isinstance(err, gemini_speech.GeminiSpeechError)
-            if sent or (refused and not err.fallback) or not speko.speko_configured():
-                if refused:
-                    raise TtsError(str(err), err.status) from err
-                raise
-            log.warning("[tts] %s: Google failed (%s), rendering through Speko", engine, err or type(err).__name__)
+        except gemini_speech.GeminiSpeechError as err:
+            raise TtsError(str(err), err.status) from err
+        return
     try:
         async with aclosing(
             speko.speko_stream_pcm(

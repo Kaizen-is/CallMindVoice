@@ -3,8 +3,8 @@ Speko Router (router.speko.dev) — port of src/lib/speech/speko.ts: ElevenLabs
 voices for TTS and ElevenLabs Scribe for STT, behind one API key (the sysadmin
 allows ElevenLabs only through Speko). The vendor is pinned (`routing.mode:
 explicit`) so a request never silently fails over to a vendor that cannot speak
-Uzbek. Gemini's speech models now come straight from Google (gemini_speech.py);
-Speko renders them only as the fallback when Google refuses a request.
+Uzbek. Gemini's speech models come straight from Google (gemini_speech.py) and
+are never sent here.
 
 Env: SPEKO_API_KEY, SPEKO_BASE_URL (default https://router.speko.dev/v1),
 SPEKO_TTS_VOICE (an ElevenLabs voice id used when a request names none of ours).
@@ -89,6 +89,8 @@ async def speko_stream_pcm(
     # 16-bit mono: `sample_rate` bytes are 0.5 s. Quick start: 0.1 s, then 0.25 s pieces.
     first_piece = (js_round(sample_rate / 5) & ~1) if quick_start else sample_rate // 2
     piece = sample_rate // 2 if quick_start else sample_rate
+    if is_gemini_tts(model):
+        raise SpekoError("gemini_not_through_speko", 400)  # Gemini's voices come from Google only
     key = _key()
     if not key:
         raise SpekoError("speko_not_configured", 503)
@@ -143,6 +145,8 @@ SPEKO_SCRIBE_LIVE_ROUTE = {"provider": "elevenlabs", "model": SPEKO_SCRIBE_LIVE_
 
 async def speko_transcribe(pcm16k: bytes, language: str | None, route: dict[str, str] = SPEKO_GEMINI_ROUTE) -> str:
     """One finished utterance as 16 kHz mono 16-bit PCM → its transcript."""
+    if route.get("provider") == "gemini":
+        raise SpekoError("gemini_not_through_speko", 400)  # Gemini's transcription comes from Google only
     key = _key()
     if not key:
         raise SpekoError("speko_not_configured", 503)

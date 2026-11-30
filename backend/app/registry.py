@@ -37,12 +37,11 @@ ENGINES: tuple[EngineInfo, ...] = (
     EngineInfo(
         "stt", "local", "Zipformer", "Open model (sherpa-onnx)", "app", True, ("uz",), 0, "models/uzbek-zipformer"
     ),
-    # Gemini's speech comes straight from Google with GEMINI_API_KEY (app/speech/gemini_speech.py, since
-    # 2026-11-25); Speko renders the same models only when Google refuses a request, or with
-    # GEMINI_SPEECH_VIA=speko. The ids keep their Speko-era names: stored choices and usage rows use them.
+    # Gemini's speech comes straight from Google with GEMINI_API_KEY (app/speech/gemini_speech.py), never
+    # through Speko. The ids keep their Speko-era names: stored choices and usage rows use them.
     EngineInfo("stt", "speko", "gemini-3.5", "Google", "cloud", False, ("uz", "ru", "en"), 0.005, "GEMINI_API_KEY"),
-    # The streaming variant of gemini-3.5: word by word from Google (app/speech/gemini_live.py), a phrase at
-    # a time through Speko (app/speech/speko_live.py); one finished utterance elsewhere.
+    # The streaming variant of gemini-3.5: word by word from Google (app/speech/gemini_live.py); one
+    # finished utterance elsewhere.
     EngineInfo(
         "stt",
         "speko_live",
@@ -114,8 +113,8 @@ ENGINES: tuple[EngineInfo, ...] = (
         "SPEKO_API_KEY",
         via="Speko",
     ),
-    # Gemini's TTS from Google (24 kHz only; other rates converted in app/speech/resample.py), Speko the
-    # fallback (app/speech/gemini_speech.py). Prices: None until set here.
+    # Gemini's TTS from Google (24 kHz only; other rates converted in app/speech/resample.py; never through
+    # Speko). Prices: None until set here.
     EngineInfo(
         "tts",
         "gemini-3.8-flash-tts",

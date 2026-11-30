@@ -121,7 +121,8 @@ async def _endpoint(form, session: Session) -> JSONResponse:  # noqa: ANN001
 
 
 async def _cloud_live(form, session: Session, engine: str) -> JSONResponse:  # noqa: ANN001
-    """The same operations, answered by a streaming cloud model (app/speech/speko_live.py)."""
+    """The same operations, answered by a streaming cloud model (app/speech/speko_live.py): Gemini from
+    Google (never Speko), Scribe through Speko."""
     if not speko_live.live_ready(engine):
         return _error("engine_not_available", 503)
     sid = form.get("sid")

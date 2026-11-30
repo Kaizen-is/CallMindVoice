@@ -6,8 +6,7 @@ as the in-app Zipformer model); each call keeps one WebSocket open to the model 
 audio as it comes. Every answer to the browser is the whole utterance heard so far.
 
   gemini_live   gemini-3.5-transcribe-live, straight from Google (gemini_live.py): word by word.
-                Through Speko only as the fallback, when Google refuses (phrase by phrase there:
-                Speko does not pass Gemini's interim words on).
+                Never through Speko: when Google refuses, the live words fail.
   scribe_live   scribe_v3_live (ElevenLabs) through Speko's wss://router.speko.dev/v1/stt/stream:
                 `transcript.delta` (interim words) and `transcript.final` (finished spans).
 
@@ -67,9 +66,9 @@ def live_engine(name: object) -> bool:
 
 
 def live_ready(engine: str) -> bool:
-    """Whether this server can stream `engine`: Gemini from Google (or Speko as the fallback), Scribe from Speko."""
+    """Whether this server can stream `engine`: Gemini from Google (GEMINI_API_KEY), Scribe from Speko."""
     if engine == "gemini_live":
-        return gemini_speech_configured() or speko_configured()
+        return gemini_speech_configured()
     return speko_configured()
 
 
@@ -389,32 +388,21 @@ class SpekoLiveStream:
             await ws.close()
 
 
-class GoogleFirst:
-    """
-    gemini_live: Google's own Live API; when Google refuses the session (the free plan's limits, a bad
-    key) and Speko is set up, the rest of the call goes through Speko's route to the same model.
-    """
+class GoogleLive:
+    """gemini_live: Google's own Live API (gemini_live.py), never Speko; its failures as LiveSttError."""
 
     def __init__(self, language: str, tenant_id: str | None, vocabulary: list[str] | None = None) -> None:
-        self.language, self.tenant_id = language, tenant_id
-        self.google = GeminiLiveStream(language, tenant_id, vocabulary) if gemini_speech_configured() else None
-        self.speko = None if self.google else SpekoLiveStream("gemini_live", language, tenant_id)
+        self.google = GeminiLiveStream(language, tenant_id, vocabulary)
 
     @property
     def last_used(self) -> float:
-        return (self.speko or self.google).last_used  # type: ignore[union-attr]
+        return self.google.last_used
 
     async def _do(self, op: str, *args: bytes) -> object:
-        if self.speko is None:
-            try:
-                return await getattr(self.google, op)(*args)
-            except GeminiLiveError as err:
-                if not err.refused or not speko_configured():
-                    raise LiveSttError(str(err)) from err
-                log.warning("[live] Google refused the live session (%s): going on through Speko", err)
-                await self.google.close()  # type: ignore[union-attr]
-                self.speko = SpekoLiveStream("gemini_live", self.language, self.tenant_id)
-        return await getattr(self.speko, op)(*args)
+        try:
+            return await getattr(self.google, op)(*args)
+        except GeminiLiveError as err:
+            raise LiveSttError(str(err)) from err
 
     async def feed(self, pcm: bytes) -> str:
         return await self._do("feed", pcm)  # type: ignore[return-value]
@@ -432,14 +420,12 @@ class GoogleFirst:
         await self._do("reset")
 
     async def close(self) -> None:
-        for stream in (self.google, self.speko):
-            if stream is not None:
-                await stream.close()
+        await self.google.close()
 
 
 # ── the open streams, one per (user, browser session, engine) ───────
 
-_streams: dict[tuple[str, str, str], "SpekoLiveStream | GoogleFirst"] = {}
+_streams: dict[tuple[str, str, str], "SpekoLiveStream | GoogleLive"] = {}
 _lock = asyncio.Lock()
 
 
@@ -458,7 +444,7 @@ async def stream_for(
     tenant_id: str | None,
     language: str = "uz",
     vocabulary: Callable[[], list[str]] | None = None,
-) -> "SpekoLiveStream | GoogleFirst":
+) -> "SpekoLiveStream | GoogleLive":
     """The browser session's stream; a new Google one is opened with `vocabulary()`'s words (Q9)."""
     if not live_ready(engine):
         raise LiveSttError("live_stt_not_configured")
@@ -469,7 +455,7 @@ async def stream_for(
         if stream is None:
             google = engine == "gemini_live"
             stream = (
-                GoogleFirst(language, tenant_id, vocabulary() if vocabulary else None)
+                GoogleLive(language, tenant_id, vocabulary() if vocabulary else None)
                 if google
                 else SpekoLiveStream(engine, language, tenant_id)
             )

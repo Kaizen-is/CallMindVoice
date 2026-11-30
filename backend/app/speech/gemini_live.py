@@ -1,6 +1,6 @@
 """
 Live words from Google's gemini-3.5-transcribe-live (the Gemini Live API), with GEMINI_API_KEY —
-used whenever GEMINI_API_KEY is set (see gemini_speech.py); through Speko with GEMINI_SPEECH_VIA=speko.
+used whenever GEMINI_API_KEY is set (see gemini_speech.py); never through Speko.
 
 The same operations as the Speko streams (speko_live.py), so /speech/live and the page do not care
 which one answers: the browser's microphone goes up in ~100 ms pieces of 16 kHz PCM and every

@@ -1,8 +1,8 @@
 """
 Live words straight from Google (app/speech/gemini_live.py, through speko_live.stream_for), against a
 local fake of the Gemini Live API socket: word-by-word interim text, the final on `audioStreamEnd`
-(flush keeps the utterance, finish ends it), stale words dropped after a reset, and Speko taking
-over when Google refuses the session.
+(flush keeps the utterance, finish ends it), stale words dropped after a reset, and a refused session
+failing (never handed to Speko).
 """
 
 import asyncio
@@ -53,7 +53,6 @@ class FakeGoogle:
 @pytest.fixture
 def servers(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("GEMINI_API_KEY", "g-key")
-    monkeypatch.setenv("GEMINI_SPEECH_VIA", "google")
     port = _free_port()
     monkeypatch.setenv("GEMINI_LIVE_URL", f"ws://127.0.0.1:{port}")
 
@@ -77,7 +76,7 @@ def test_word_by_word_then_flush_settles_and_keeps_the_utterance(servers) -> Non
         server = await servers(fake)
         try:
             stream = await speko_live.stream_for("u1", "sid-gemini-0001", "gemini_live", "t1")
-            assert isinstance(stream, speko_live.GoogleFirst)
+            assert isinstance(stream, speko_live.GoogleLive)
             await stream.reset()  # opens the session ahead of the words
             seen = []
             for _ in range(3):
@@ -155,29 +154,27 @@ def test_reset_drops_the_old_audios_words(servers) -> None:  # noqa: ANN001
     assert asyncio.run(scenario()) == "yangi."
 
 
-def test_speko_takes_over_when_google_refuses(servers, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+def test_refusal_is_an_error_even_with_speko(servers, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
     google = FakeGoogle(["x"], refuse="Quota exceeded for quota metric 'Live sessions' (free tier)")
     speko = FakeSpeko(["Salom", "dunyo"])
     monkeypatch.setenv("SPEKO_API_KEY", "s-key")
     speko_port = _free_port()
     monkeypatch.setenv("SPEKO_BASE_URL", f"http://127.0.0.1:{speko_port}/v1")
 
-    async def scenario() -> str:
+    async def scenario() -> None:
         g = await servers(google)
         s = await websockets.serve(speko.handler, "127.0.0.1", speko_port)
         try:
             stream = await speko_live.stream_for("u1", "sid-gemini-0002", "gemini_live", "t1")
             await stream.feed(PIECE)
-            await stream.feed(PIECE)
-            heard = await stream.finish(b"")
-            await speko_live.close_stream("u1", "sid-gemini-0002")
-            return heard
         finally:
+            await speko_live.close_stream("u1", "sid-gemini-0002")
             g.close()
             s.close()
 
-    assert asyncio.run(scenario()) == "Salom dunyo"
-    assert speko.configures[0]["routing"]["model"] == "gemini-3.5-transcribe-live"
+    with pytest.raises(speko_live.LiveSttError, match="Quota exceeded"):
+        asyncio.run(scenario())
+    assert speko.configures == []  # Speko was never asked
 
 
 def test_refusal_without_speko_is_an_error(servers) -> None:  # noqa: ANN001

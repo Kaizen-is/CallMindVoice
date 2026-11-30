@@ -27,7 +27,7 @@ export type TtsChoice =
   | 'gemini-3.8-flash-tts'
   | 'gemini-3.8-flash-lite-tts';
 
-/** The Gemini TTS models (from Google, Speko the fallback): they speak with Gemini's own voices. */
+/** The Gemini TTS models (from Google, never through Speko): they speak with Gemini's own voices. */
 export const GEMINI_TTS: ReadonlySet<string> = new Set(['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']);
 
 export const STT_MODELS: Array<{ id: SttChoice; name: string; detail: string; setup: string }> = [

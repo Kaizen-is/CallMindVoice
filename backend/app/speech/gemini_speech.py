@@ -6,9 +6,9 @@ the key the app already has for the Gemini LLM (GEMINI_API_KEY, from https://ais
   gemini-3.5-transcribe                             one finished utterance → text
   gemini-3.5-transcribe-live                        live words while the caller speaks (gemini_live.py)
 
-On whenever GEMINI_API_KEY is set (since 2026-11-25, when the key moved to a paid prepay account; until
-then Gemini's speech went through Speko). Speko stays the fallback when Google refuses a request (quota,
-no credit, an outage); GEMINI_SPEECH_VIA=speko sends everything through Speko again.
+Gemini's speech never goes through Speko (the user's rule, 2026-11-30): with GEMINI_API_KEY set it comes
+from Google, and a request Google refuses (quota, no credit, an outage) fails; without the key the Gemini
+speech models are not offered.
 """
 
 import asyncio
@@ -59,17 +59,16 @@ def _key() -> str:
 
 
 def gemini_speech_configured() -> bool:
-    """Whether Gemini's speech goes to Google: the key set and GEMINI_SPEECH_VIA not `speko` (else Speko)."""
-    return env("GEMINI_SPEECH_VIA", "google").strip().lower() != "speko" and bool(_key())
+    """Whether Gemini's speech models can run here: GEMINI_API_KEY is set."""
+    return bool(_key())
 
 
 class GeminiSpeechError(Exception):
-    """A request Google refused or failed. `fallback`: nothing was delivered yet, so another route may try."""
+    """A request Google refused or failed."""
 
-    def __init__(self, message: str, status: int = 502, fallback: bool = True) -> None:
+    def __init__(self, message: str, status: int = 502) -> None:
         super().__init__(message)
         self.status = status
-        self.fallback = fallback
 
 
 def _failure(model: str, status: int, body: str) -> GeminiSpeechError:
@@ -119,7 +118,7 @@ async def gemini_tts_stream(
 ) -> AsyncIterator[bytes]:
     """
     Render `text` with a Gemini TTS model, yielding mono 16-bit PCM at `sample_rate` as it arrives.
-    Raises GeminiSpeechError (fallback=True) when Google refuses before any audio is out.
+    Raises GeminiSpeechError when Google refuses or the stream fails.
     """
     key = _key()
     if not key:
@@ -149,7 +148,7 @@ async def gemini_tts_stream(
         async def pcm() -> AsyncIterator[bytes]:
             async for event in _sse_events(read_until(res, deadline)):
                 if isinstance(event, dict) and event.get("error"):
-                    raise GeminiSpeechError(f"gemini_stream_error: {event['error']}", 502, fallback=False)
+                    raise GeminiSpeechError(f"gemini_stream_error: {event['error']}", 502)
                 for data, mime in _audio_parts(event):
                     yield _pcm_of(data, mime)
 
