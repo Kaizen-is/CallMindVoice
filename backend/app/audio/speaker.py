@@ -14,6 +14,12 @@ First turn: the longest piece defines a CANDIDATE voiceprint (the person at the 
 most); pieces that agree with it are enrolled together, nothing is muted. A first phrase whose judged
 speech mostly disagrees with its longest piece (two people talking at once) enrolls nothing.
 
+Short first phrases ("Ha", "Assalomu alaykum"), each with too little speech to learn from: the speech
+of the call's consecutive kept ones is collected (memory only, at most POOL_MAX_MS, forgotten with
+the call) and enrols a candidate once it adds up to MIN_ENROLL_MS, if the phrases agree with each
+other (`_gather`: the halves by ENROLL_CONSISTENCY, each phrase with the longest by the threshold);
+if not, the collection is dropped and starts again.
+
 The first voice heard may be a colleague's (the caller had not spoken yet), so the candidate is not
 trusted to mute anyone until a later phrase matches it ("confirmed"). Until then a phrase that does
 not match is kept, reported as uncertain, and remembered as a challenger; when the next mismatching
@@ -63,6 +69,8 @@ MIN_ENROLL_MS = 1500  # speech needed to learn the caller's voice
 ENROLL_CONSISTENCY = 0.35  # the phrase's first and second half must be this alike (one voice throughout)
 ENROLL_CLEAN = 0.60  # the voice as recorded vs what isolation kept (another voice mixed in pulls them apart)
 MAX_ENROLL_DISAGREE = 0.5  # a first phrase whose judged speech mostly disagrees enrolls nothing
+POOL_MAX_MS = 3000  # speech kept from short first phrases until they can enrol a candidate
+MAX_POOLS = 200
 CALL_TTL_S = 30 * 60
 MAX_CALLS = 2000
 FADE_MS = 15
@@ -218,6 +226,8 @@ class SpeakerDecision:
 _prints: OrderedDict[str, Voiceprint] = OrderedDict()
 _recent: OrderedDict[tuple[str, str], tuple[bytes, SpeakerDecision]] = OrderedDict()
 _last: dict[str, SpeakerDecision] = {}
+# The speech of a call's short first phrases (no voiceprint yet), and when it last grew.
+_pools: OrderedDict[str, tuple[list[np.ndarray], float]] = OrderedDict()
 _store_lock = threading.Lock()
 
 
@@ -230,6 +240,8 @@ def _purge(now: float) -> None:
         _last.pop(cid, None)
     while len(_recent) > 64:
         _recent.popitem(last=False)
+    for cid in [c for c, (_, at) in _pools.items() if now - at > CALL_TTL_S]:
+        _pools.pop(cid, None)
     # Decisions of calls that never enrolled (and whose hang-up never came) go too.
     for cid in [c for c in _last if c not in _prints][: max(0, len(_last) - MAX_CALLS)]:
         _last.pop(cid, None)
@@ -239,6 +251,7 @@ def forget(call_id: str) -> None:
     with _store_lock:
         _prints.pop(call_id, None)
         _last.pop(call_id, None)
+        _pools.pop(call_id, None)
         for key in [k for k in _recent if k[0] == call_id]:
             _recent.pop(key, None)
 
@@ -262,6 +275,7 @@ def reset() -> None:
         _prints.clear()
         _recent.clear()
         _last.clear()
+        _pools.clear()
 
 
 # ── the check ───────────────────────────────────────────────────────
@@ -304,6 +318,75 @@ def _touch(call_id: str, known: Voiceprint) -> None:
             _prints.move_to_end(call_id)
 
 
+def _pool_add(call_id: str, speech: np.ndarray) -> None:
+    with _store_lock:
+        phrases = [*_pools.pop(call_id, ([], 0.0))[0], speech]
+        while len(phrases) > 1 and sum(len(p) for p in phrases) > POOL_MAX_MS * RATE / 1000:
+            phrases.pop(0)
+        _pools[call_id] = (phrases, time.time())
+        while len(_pools) > MAX_POOLS:
+            _pools.popitem(last=False)
+
+
+def _pool_drop(call_id: str) -> None:
+    with _store_lock:
+        _pools.pop(call_id, None)
+
+
+def _gather(
+    call_id: str, samples: np.ndarray, segs: list[SpeechSegment], pieces: list[Piece], limit: float
+) -> SpeakerDecision:
+    """
+    A first phrase with too little speech to learn from alone: collected with the call's earlier such
+    phrases (only a kept phrase adds to them: the change is held like any other). Together they enrol
+    a candidate once they reach MIN_ENROLL_MS, if they agree: the two halves of their speech
+    (ENROLL_CONSISTENCY), and every phrase with VERIFY_MIN_SPEECH_MS of speech with the longest one.
+    Stricter than one phrase's pieces (MAX_ENROLL_DISAGREE: mostly agree), because with two or three
+    separate turns "mostly" lets a shorter second voice be outvoted and learned along (two speakers'
+    1 s replies, benchmarks/stt-uz: 2 of 10 pairs enrolled that way, 1 of 10 with this rule; one
+    speaker's: 7 of 10 either way). If they disagree, the collection is dropped and starts again.
+    """
+    speech_ms = sum(s.end_ms - s.start_ms for s in segs)
+    speech = np.concatenate([_cut(samples, s) for s in segs])
+    with _store_lock:
+        phrases = [*_pools.get(call_id, ([], 0.0))[0], speech]
+    total_ms = sum(len(p) for p in phrases) * 1000 / RATE
+    if total_ms < MIN_ENROLL_MS:
+        callstate.change(lambda: _pool_add(call_id, speech))
+        return SpeakerDecision("learning", speech_ms, 0, pieces, limit, note="too_little_speech")
+    judged = [p for p in phrases if len(p) * 1000 / RATE >= VERIFY_MIN_SPEECH_MS]
+    if not judged:
+        callstate.change(lambda: _pool_add(call_id, speech))
+        return SpeakerDecision("learning", speech_ms, 0, pieces, limit, note="too_little_speech")
+    together = np.concatenate(phrases)
+    half = len(together) // 2
+    consistency = float(embed(together[:half]) @ embed(together[half:]))
+    longest = max(judged, key=len)
+    ref = embed(longest)
+    if consistency < ENROLL_CONSISTENCY or any(float(embed(p) @ ref) < limit for p in judged if p is not longest):
+        callstate.change(lambda: _pool_drop(call_id))
+        return SpeakerDecision("learning", speech_ms, 0, pieces, limit, score=consistency, note="overlapped")
+    vector = embed(np.concatenate(judged))
+
+    def enrol() -> None:
+        with _store_lock:
+            _pools.pop(call_id, None)
+            _prints.setdefault(call_id, Voiceprint(vector, total_ms, time.time()))
+
+    callstate.change(enrol)
+    return SpeakerDecision(
+        "enrolled",
+        speech_ms,
+        0,
+        pieces,
+        limit,
+        verdict="candidate",
+        reference="candidate",
+        score=consistency,
+        note=f"learned from {len(phrases)} short phrases",
+    )
+
+
 def _decide(call_id: str, samples: np.ndarray) -> tuple[np.ndarray | None, SpeakerDecision]:
     """The utterance with other voices muted (None: unchanged), and what was decided."""
     limit = threshold()
@@ -319,7 +402,7 @@ def _decide(call_id: str, samples: np.ndarray) -> tuple[np.ndarray | None, Speak
         # First turn: the longest piece defines a candidate; pieces that agree are enrolled with it.
         pieces = [Piece(s.start_ms, s.end_ms, None, True) for s in segs]
         if not judged or sum(lengths) < MIN_ENROLL_MS:
-            return None, SpeakerDecision("learning", sum(lengths), 0, pieces, limit, note="too_little_speech")
+            return None, _gather(call_id, samples, segs, pieces, limit)
         longest = max(judged, key=lambda i: lengths[i])
         ref = embed(_cut(samples, segs[longest]))
         enroll = [longest]
@@ -334,12 +417,14 @@ def _decide(call_id: str, samples: np.ndarray) -> tuple[np.ndarray | None, Speak
         judged_ms = sum(lengths[i] for i in judged)
         if enroll_ms < judged_ms * (1 - MAX_ENROLL_DISAGREE):
             # Two voices at once: learning from it could make the wrong person the caller, so nothing
-            # is enrolled; the next phrase tries again.
+            # is enrolled (nor kept from short phrases before it); the next phrase tries again.
+            callstate.change(lambda: _pool_drop(call_id))
             return None, SpeakerDecision("learning", sum(lengths), 0, pieces, limit, note="overlapped")
         vector = embed(np.concatenate([_cut(samples, segs[i]) for i in sorted(enroll)]))
 
         def enrol() -> None:
             with _store_lock:
+                _pools.pop(call_id, None)
                 _prints.setdefault(call_id, Voiceprint(vector, enroll_ms, time.time()))
 
         callstate.change(enrol)  # held during a prefetch: only the phrase the turn uses enrols
