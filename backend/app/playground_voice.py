@@ -21,7 +21,8 @@ import regex as re
 from fastapi.responses import StreamingResponse
 
 from app import background
-from app.audio.pipeline import prepare_live
+from app.audio import callstate
+from app.audio.pipeline import isolate_turn, prepare_live
 from app.catalog import VOICES
 from app.engine.conversation import agent_target
 from app.jscompat import JS_S, js_json, js_trim, js_trim_end, js_trim_start, utf16_len
@@ -461,8 +462,24 @@ def filler_for(agent: dict[str, Any], call_id: str, said: str, pick: VoicePick) 
 PREFETCH_TTL_S = 20.0
 
 
-def _audio_key(audio: bytes, lang: str, engine: str) -> str:
-    return f"{engine}:{lang}:{hashlib.sha1(audio).hexdigest()}"
+@dataclass(frozen=True)
+class Isolation:
+    """The page's voice isolation switch is on for this phrase; `phrase` = the streamed phrase it names."""
+
+    call_id: str
+    phrase: tuple[int, int] | None = None
+
+
+def _audio_key(audio: bytes, lang: str, engine: str, isolation: Isolation | None = None) -> str:
+    how = "" if isolation is None else f":iso:{isolation.phrase}"
+    return f"{engine}:{lang}{how}:{hashlib.sha1(audio).hexdigest()}"
+
+
+async def _for_stt(audio: bytes, isolation: Isolation | None) -> bytes:
+    """What STT hears: the phrase isolated (switch on), else the audio through the env-flag pipeline."""
+    if isolation is not None:
+        return await isolate_turn(audio, isolation.call_id, isolation.phrase)
+    return await prepare_live(audio, "browser")
 
 
 def _quiet(task: asyncio.Task) -> None:
@@ -470,31 +487,63 @@ def _quiet(task: asyncio.Task) -> None:
         task.exception()  # a failure is retried by the turn itself
 
 
-def prefetch_heard(call_id: str, audio: bytes, lang: str, engine: str, words: list[str] | None = None) -> None:
-    """Start transcribing a phrase the page offered at an early pause (`words`: names and terms to expect)."""
+def prefetch_heard(
+    call_id: str,
+    audio: bytes,
+    lang: str,
+    engine: str,
+    words: list[str] | None = None,
+    isolation: Isolation | None = None,
+) -> None:
+    """
+    Start transcribing a phrase the page offered at an early pause (`words`: names and terms to
+    expect). What isolation would learn about the call is held (app/audio/callstate.py) and applied
+    only when the turn uses this very prefetch.
+    """
+    learned: list[callstate.Change] = []
 
     async def heard() -> Transcript:
-        return await transcribe(
-            await prepare_live(audio, "browser"), language=lang, clean=True, engine=engine, vocabulary=words
-        )
+        with callstate.held() as pending:
+            prepared = await _for_stt(audio, isolation)
+        learned.extend(pending)
+        return await transcribe(prepared, language=lang, clean=True, engine=engine, vocabulary=words)
 
     task = asyncio.get_running_loop().create_task(heard())
     task.add_done_callback(_quiet)
-    _heard[call_id] = {"key": _audio_key(audio, lang, engine), "at": time.time(), "transcript": task}
+    _heard[call_id] = {
+        "key": _audio_key(audio, lang, engine, isolation),
+        "at": time.time(),
+        "transcript": task,
+        "learned": learned,
+    }
     if len(_heard) > 500:
         stale = time.time() - PREFETCH_TTL_S
         for cid in [c for c, e in _heard.items() if e["at"] < stale]:
             del _heard[cid]
 
 
-async def heard_in(call_id: str, audio: bytes, lang: str, engine: str, words: list[str] | None = None) -> Transcript:
+async def heard_in(
+    call_id: str,
+    audio: bytes,
+    lang: str,
+    engine: str,
+    words: list[str] | None = None,
+    isolation: Isolation | None = None,
+) -> Transcript:
     """What the caller said: the prefetched transcript when it matches, else a fresh one."""
     entry = _heard.pop(call_id, None)
-    if entry and entry["key"] == _audio_key(audio, lang, engine) and time.time() - entry["at"] < PREFETCH_TTL_S:
+    if (
+        entry
+        and entry["key"] == _audio_key(audio, lang, engine, isolation)
+        and time.time() - entry["at"] < PREFETCH_TTL_S
+    ):
         try:
-            return await entry["transcript"]
+            heard = await entry["transcript"]
         except Exception:  # noqa: BLE001 - transcribe again below
             pass
+        else:
+            callstate.apply(entry["learned"])
+            return heard
     return await transcribe(
-        await prepare_live(audio, "browser"), language=lang, clean=True, engine=engine, vocabulary=words
+        await _for_stt(audio, isolation), language=lang, clean=True, engine=engine, vocabulary=words
     )

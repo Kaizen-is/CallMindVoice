@@ -1,0 +1,7 @@
+Nearfield
+Copyright 2026 Ground State Foundry
+
+Nearfield v2 (this version) contains no third-party model. The model and its weights are by Ground State Foundry.
+
+Nearfield v1 (tags v1.0.0 and v1.1.0) includes the DeepFilterNet3 model weights and architecture by Hendrik Schröter
+(https://github.com/Rikorose/DeepFilterNet), licensed under MIT OR Apache-2.0; see the NOTICE file at those tags.

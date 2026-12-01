@@ -60,7 +60,7 @@ async def capabilities(session: LoggedIn) -> JSONResponse:
                     "model": p.model,
                     "nativeRates": list(p.native_rates),
                     "available": p.available(),
-                    "kind": "dominant_speaker",
+                    "kind": "near_voice" if name == "nearfield" else "dominant_speaker",
                 }
                 for name, p in iso.PROVIDERS.items()
             ],

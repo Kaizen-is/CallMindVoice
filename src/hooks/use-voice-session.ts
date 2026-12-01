@@ -9,6 +9,7 @@ import {
   type Recording,
   type RecordingResult,
 } from '@/lib/audio';
+import { PhraseStream, type PostPiece } from '@/lib/voice/phrase-stream';
 
 /**
  * This much quiet ends the caller's turn. It was 800 ms, which cut callers off when they paused
@@ -86,6 +87,13 @@ interface UseVoiceSessionOptions {
   getPlaybackLevel?: () => number;
   /** Mic level 0–1 on every animation frame, for visuals that must not re-render React. */
   onLevel?: (level: number) => void;
+  /**
+   * Stream each phrase to the server while it is spoken (`postPhrasePiece` sends one piece), so voice
+   * isolation runs as the caller talks; the recording then carries `phrase` for the turn. Read on
+   * every phrase, so it can be switched during a call. Without `postPhrasePiece` nothing is attached.
+   */
+  streamPhrases?: boolean;
+  postPhrasePiece?: PostPiece;
 }
 
 const voiceLog = (event: string, detail?: Record<string, unknown>) => {
@@ -101,6 +109,8 @@ export function useVoiceSession({
   onError,
   onLevel,
   getPlaybackLevel,
+  streamPhrases = false,
+  postPhrasePiece,
 }: UseVoiceSessionOptions) {
   const [voiceState, setVoiceState] = useState<VoiceState>('idle');
   const [level, setLevel] = useState(0);
@@ -145,6 +155,10 @@ export function useVoiceSession({
   const onErrorRef = useRef(onError);
   const onLevelRef = useRef(onLevel);
   const getPlaybackLevelRef = useRef(getPlaybackLevel);
+  /** The phrase streamed to the server while spoken (null: not attached). */
+  const phraseRef = useRef<PhraseStream | null>(null);
+  const streamPhrasesRef = useRef(streamPhrases);
+  const postPhrasePieceRef = useRef(postPhrasePiece);
   /** Recent peak of the agent's output level (decays; echo arrives a little after the sound). */
   const playbackPeakRef = useRef(0);
   /** Learned mic level per unit of playback level: how much of the agent's voice comes back. */
@@ -164,7 +178,9 @@ export function useVoiceSession({
     onErrorRef.current = onError;
     onLevelRef.current = onLevel;
     getPlaybackLevelRef.current = getPlaybackLevel;
-  }, [onUtterance, onSpeculate, onBargeIn, onError, onLevel, getPlaybackLevel]);
+    streamPhrasesRef.current = streamPhrases;
+    postPhrasePieceRef.current = postPhrasePiece;
+  }, [onUtterance, onSpeculate, onBargeIn, onError, onLevel, getPlaybackLevel, streamPhrases, postPhrasePiece]);
 
   const transition = useCallback((next: VoiceState) => {
     stateRef.current = next;
@@ -180,6 +196,7 @@ export function useVoiceSession({
     partsRef.current = [];
     speculationRef.current = null;
     segmentRef.current += 1;
+    phraseRef.current?.cancel();
     const recording = recordingRef.current;
     recordingRef.current = null;
     recording?.cancel();
@@ -236,7 +253,10 @@ export function useVoiceSession({
         return;
       }
       if (pending === speculation) recording?.cancel();
-      finalizedRef.current = pending;
+      // Streamed while spoken: the turn names it. The pause held: the speculation already does.
+      const endMark = phraseRef.current?.end() ?? null;
+      const final = pending === speculation || !endMark ? pending : pending.then((r) => ({ ...r, phrase: endMark }));
+      finalizedRef.current = final;
       const timing: UtteranceTiming = {
         speechEndedAt: lastVoiceAtRef.current || performance.now(),
         finalizedAt: performance.now(),
@@ -256,7 +276,7 @@ export function useVoiceSession({
 
       const generation = generationRef.current;
       const turnId = turnIdRef.current;
-      void pending
+      void final
         .then(async (result) => {
           if (!activeRef.current || generation !== generationRef.current) return;
           voiceLog('utterance_finalized', {
@@ -297,7 +317,10 @@ export function useVoiceSession({
         /* the pause will finalize on the speculation alone */
       });
     partsRef.current = [...partsRef.current, recording.stopRaw()];
-    const speculation = Promise.all(partsRef.current).then(joinRecordings);
+    const mark = phraseRef.current?.mark() ?? null;
+    const speculation = Promise.all(partsRef.current)
+      .then(joinRecordings)
+      .then((r) => (mark ? { ...r, phrase: mark } : r));
     speculationRef.current = speculation;
     voiceLog('speech_paused', { turnId });
     void speculation
@@ -319,6 +342,7 @@ export function useVoiceSession({
       candidateLastVoiceAtRef.current = now;
       turnIdRef.current += 1;
       const candidateTurn = turnIdRef.current;
+      if (streamPhrasesRef.current) phraseRef.current?.begin(now);
       void startRecording(streamRef.current)
         .then((recording) => {
           if (
@@ -485,6 +509,8 @@ export function useVoiceSession({
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
       rafRef.current = 0;
       clearCandidate();
+      phraseRef.current?.detach();
+      phraseRef.current = null;
       sourceRef.current?.disconnect();
       sourceRef.current = null;
       analyserRef.current = null;
@@ -568,6 +594,19 @@ export function useVoiceSession({
       voiceLog('microphone_ready');
       voiceLog('listening');
       rafRef.current = requestAnimationFrame(analyse);
+      if (postPhrasePieceRef.current) {
+        const post: PostPiece = (seq, offset, pcm) =>
+          postPhrasePieceRef.current?.(seq, offset, pcm) ?? Promise.resolve(false);
+        void PhraseStream.attach(context, source, post).then((phrase) => {
+          if (!phrase) return;
+          if (!activeRef.current || generation !== generationRef.current) {
+            phrase.detach();
+            return;
+          }
+          phraseRef.current = phrase;
+          voiceLog('phrase_stream_ready');
+        });
+      }
       return true;
     } catch (cause) {
       startingRef.current = false;

@@ -1,6 +1,20 @@
 """
 Voice isolation: keep the primary speaker, suppress competing voices. Pluggable providers.
 
+Provider "nearfield" (the default since 1 Dec 2026) — Nearfield v2.3 `best` on onnxruntime, in this
+process, 16 kHz, one CPU thread (app/audio/nearfield.py; ported from Sardorbek's develop branch).
+It keeps the voice NEAREST the microphone and turns the people further away down (~16 dB, not to
+nothing). Measured on the production server (i7-14700K, 1 Dec 2026): ~0.1 s of CPU per second of
+speech; streamed while the caller speaks (app/audio/live_isolation.py) the turn waits ~12 ms for it.
+
+Live calls (the Playground's "voice isolation" switch): the model decides "the caller is the nearest
+voice heard so far in the call", so each call keeps the model's state from the end of its FIRST
+phrase (`nearfield.Snapshot`, ~130 KB) and starts every later phrase from it: a colleague who talks
+before the caller in a later phrase is then not taken for the caller. Same clip, same start, same
+output, so a prefetch and its turn agree. A prefetch's changes are held (app/audio/callstate.py) and
+applied only when the turn uses that very prefetch. Memory only, per call, dropped after CALL_TTL_S
+or at hang-up.
+
 Provider "inworld" — Inworld voice-isolator (Apache-2.0 code and weights, 48 kHz mono, PyTorch,
 offline 64M / realtime 58M parameters). It needs torch and downloads its weights from Hugging Face,
 so it runs as a separate sidecar (`tools/voice_isolator_sidecar.py`) instead of inside this process;
@@ -15,18 +29,22 @@ Other candidates checked (Nov 2026), not wired up:
 A new provider implements `VoiceIsolationProcessor` (app/audio/types.py) and joins PROVIDERS.
 
 Model rates: a 48 kHz model given 16 kHz audio gets it upsampled, which restores no high band, and
-8 kHz phone audio even less; the stage says so in its notes. The STT lab sends files at their own
-rate so the model sees the full band.
+8 kHz phone audio even less; the stage says so in its notes. Nearfield works at 16 kHz: in the lab
+its output is put back at the clip's own rate (same length, aligned) but carries nothing above 8 kHz.
 """
 
+import asyncio
 import logging
+import threading
 import time
+from collections import OrderedDict
 from urllib.parse import urljoin
 
 import numpy as np
 
 from app import http
-from app.audio.dsp import level_db, resample, to_wav
+from app.audio import callstate, nearfield
+from app.audio.dsp import level_db, resample, speech_level_db, to_wav
 from app.audio.types import StageResult
 from app.env import env
 from app.speech.wav import decode_wav
@@ -102,9 +120,208 @@ class InworldSidecar:
             stage.ms = (time.perf_counter() - started) * 1000
 
 
-PROVIDERS = {"inworld": InworldSidecar()}
+# ── Nearfield: per-call state (live calls) ──────────────────────────
+
+RATE = nearfield.SR
+CALL_TTL_S = 30 * 60
+MAX_CALLS = 2000
+MIN_PRIME_SPEECH_DB = -50.0  # a first phrase quieter than this teaches the model nothing
+
+_calls: OrderedDict[str, tuple[nearfield.Snapshot, float]] = OrderedDict()
+_calls_lock = threading.Lock()
+# The caller's voice level after isolation, per call and per source: "clip" (the uploaded phrase,
+# which the browser levels up to 8x) and "stream" (the raw microphone, isolated while they speak)
+# are not comparable with each other.
+_caller_db: dict[tuple[str, str], float] = {}
+
+
+def isolation_model() -> str:
+    """NEARFIELD_QUALITY (default best; fast only with its own weights, see nearfield.py)."""
+    model = env("NEARFIELD_QUALITY", nearfield.DEFAULT_MODEL).strip().lower()
+    return model if model in nearfield.LOOKAHEAD else nearfield.DEFAULT_MODEL
+
+
+def isolation_post() -> str:
+    """NEARFIELD_POST (default none: the network output as it is)."""
+    post = env("NEARFIELD_POST", nearfield.DEFAULT_POST).strip().lower()
+    return post if post in nearfield.POSTS else nearfield.DEFAULT_POST
+
+
+def nearfield_ready() -> bool:
+    return nearfield.available(isolation_model())
+
+
+def _start_for(call_id: str | None) -> nearfield.Snapshot | None:
+    if not call_id:
+        return None
+    with _calls_lock:
+        hit = _calls.get(call_id)
+        if hit is None:
+            return None
+        # In use: a long call keeps its state (CALL_TTL_S counts from the last phrase, not the first).
+        _calls[call_id] = (hit[0], time.time())
+        _calls.move_to_end(call_id)
+        return hit[0]
+
+
+def _drop_levels(call_id: str) -> None:
+    for key in [k for k in _caller_db if k[0] == call_id]:
+        _caller_db.pop(key, None)
+
+
+def _remember(call_id: str, snap: nearfield.Snapshot, voice_db: float, source: str = "clip") -> None:
+    now = time.time()
+    with _calls_lock:
+        if call_id in _calls:
+            return
+        _calls[call_id] = (snap, now)
+        _caller_db[(call_id, source)] = voice_db
+        for cid in [c for c, (_, at) in _calls.items() if now - at > CALL_TTL_S]:
+            _calls.pop(cid, None)
+            _drop_levels(cid)
+        while len(_calls) > MAX_CALLS:
+            cid, _ = _calls.popitem(last=False)
+            _drop_levels(cid)
+
+
+def _set_level(call_id: str, source: str, voice_db: float) -> None:
+    with _calls_lock:
+        if call_id in _calls:
+            _caller_db.setdefault((call_id, source), voice_db)
+
+
+def call_state(
+    stage: StageResult,
+    call_id: str | None,
+    x: np.ndarray,
+    out: np.ndarray,
+    start: nearfield.Snapshot | None,
+    end: nearfield.Snapshot,
+    source: str = "clip",
+) -> None:
+    """
+    After a call's phrase was isolated: the first phrase primes the call (model state and the
+    caller's voice level); a later one is measured against that level (`below_caller_db`, shown in
+    the log only). Changes are held during a prefetch (app/audio/callstate.py).
+    """
+    if not call_id:
+        return
+    voice_db = speech_level_db(out, RATE)
+    if start is None:
+        if level_db(x) > MIN_PRIME_SPEECH_DB:
+            callstate.change(lambda: _remember(call_id, end, voice_db, source))
+    else:
+        with _calls_lock:
+            caller_db = _caller_db.get((call_id, source))
+        if caller_db is None:
+            # Primed from the other source: this phrase sets this source's level.
+            callstate.change(lambda: _set_level(call_id, source, voice_db))
+        else:
+            stage.below_caller_db = max(0.0, caller_db - voice_db)
+            stage.notes.append(f"voice {voice_db:.0f} dB, caller {caller_db:.0f} dB")
+    stage.notes.append("call state: continued" if start is not None else "call state: first phrase")
+
+
+def forget(call_id: str) -> None:
+    with _calls_lock:
+        _calls.pop(call_id, None)
+        _drop_levels(call_id)
+
+
+def reset() -> None:
+    with _calls_lock:
+        _calls.clear()
+        _caller_db.clear()
+
+
+def primed(call_id: str) -> bool:
+    with _calls_lock:
+        return call_id in _calls
+
+
+def isolate_sync(
+    samples: np.ndarray, sample_rate: int, model: str, post: str, call_id: str | None = None
+) -> tuple[np.ndarray, StageResult]:
+    """The isolated clip at 16 kHz and the stage. Never raises: a failure returns the input unchanged."""
+    stage = StageResult(
+        "voice_isolation",
+        "unavailable",
+        provider="nearfield",
+        model=f"nearfield-v2.3-{model}",
+        sample_rate_in=sample_rate,
+        sample_rate_out=sample_rate,
+        level_in_db=level_db(samples),
+    )
+    if not nearfield.available(model):
+        stage.error = "model_not_installed"
+        return samples, stage
+    t = time.perf_counter()
+    try:
+        x = samples if sample_rate == RATE else resample(samples, sample_rate, RATE)
+        start = _start_for(call_id)
+        out, end = nearfield.clean(x, model=model, post=post, start=start)
+        call_state(stage, call_id, x, out, start, end, "clip")
+        stage.status = "ran"
+        stage.sample_rate_out = RATE
+        stage.level_out_db = level_db(out)
+        stage.notes.append(f"post: {post}")
+        if sample_rate > RATE:
+            stage.notes.append(f"{sample_rate} → 16000 Hz (the model's rate)")
+        elif sample_rate < RATE:
+            stage.notes.append(f"{sample_rate} Hz input: no band above {sample_rate // 2} Hz to work with")
+        stage.ms = (time.perf_counter() - t) * 1000
+        secs = len(x) / RATE
+        if secs:
+            stage.notes.append(f"RTF {stage.ms / 1000 / secs:.2f}")
+        return out, stage
+    except Exception as err:  # noqa: BLE001
+        stage.status, stage.error = "failed", str(err)[:200]
+        stage.ms = (time.perf_counter() - t) * 1000
+        log.warning("[isolation] nearfield failed: %s", err)
+        return samples, stage
+
+
+async def isolate(
+    samples: np.ndarray, sample_rate: int, model: str, post: str, call_id: str | None = None
+) -> tuple[np.ndarray, StageResult]:
+    """`isolate_sync` off the event loop (the model is CPU work)."""
+    return await asyncio.to_thread(isolate_sync, samples, sample_rate, model, post, call_id)
+
+
+class NearfieldIsolator:
+    """Nearfield as a provider of the clip pipeline (the lab): no call state, the clip's own rate out."""
+
+    name = "nearfield"
+    native_rates = (RATE,)
+
+    @property
+    def model(self) -> str:
+        return f"nearfield-v2.3-{isolation_model()}"
+
+    def available(self) -> bool:
+        return nearfield_ready()
+
+    async def process_clip(self, samples: np.ndarray, sample_rate: int) -> tuple[np.ndarray, StageResult]:
+        out, stage = await isolate(samples, sample_rate, isolation_model(), isolation_post())
+        if stage.status != "ran":
+            stage.sample_rate_out = sample_rate
+            return samples, stage
+        if sample_rate != RATE:
+            # Back at the clip's rate, so the pipeline and the waveforms line up (no band above 8 kHz).
+            out = resample(out, RATE, sample_rate)
+            stage.sample_rate_out = sample_rate
+        if len(out) >= len(samples):
+            out = out[: len(samples)]
+        else:
+            out = np.concatenate([out, np.zeros(len(samples) - len(out), dtype=np.float32)])
+        stage.level_out_db = level_db(out)
+        return out.astype(np.float32), stage
+
+
+PROVIDERS = {"nearfield": NearfieldIsolator(), "inworld": InworldSidecar()}
+DEFAULT_PROVIDER = "nearfield"
 
 
 def provider(name: str | None = None):  # noqa: ANN201
-    """The configured provider (VOICE_ISOLATION_PROVIDER, default inworld), or None if unknown."""
-    return PROVIDERS.get(name or env("VOICE_ISOLATION_PROVIDER", "inworld"))
+    """The configured provider (VOICE_ISOLATION_PROVIDER, default nearfield), or None if unknown."""
+    return PROVIDERS.get(name or env("VOICE_ISOLATION_PROVIDER", DEFAULT_PROVIDER))

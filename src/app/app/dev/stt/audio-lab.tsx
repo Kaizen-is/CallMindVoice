@@ -37,7 +37,7 @@ const RECOMMENDED: Settings = {
   gain: true,
   noiseSuppression: false,
   voiceIsolation: true,
-  isolationProvider: 'inworld',
+  isolationProvider: 'nearfield',
   vad: 'energy',
   trim: false,
   minSpeechMs: 250,
@@ -447,6 +447,16 @@ export function AudioLab({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stageUrl]);
 
+  // A provider remembered from before (Inworld, not installed here): the one that can run instead.
+  useEffect(() => {
+    const list = caps?.voiceIsolation ?? [];
+    if (list.some((p) => p.id === settings.isolationProvider && p.available)) return;
+    const usable = list.find((p) => p.available);
+    if (usable) update({ isolationProvider: usable.id });
+    // only when the capabilities arrive
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [caps]);
+
   const isolationProviders = caps?.voiceIsolation ?? [];
   const isolationAvailable = isolationProviders.some((p) => p.id === settings.isolationProvider && p.available);
   const sileroAvailable = caps?.vad.some((v) => v.id === 'silero' && v.available) ?? false;
@@ -573,7 +583,13 @@ export function AudioLab({
                 k="voiceIsolation"
                 label={tx('voiceIsolation')}
                 disabled={!isolationAvailable}
-                note={isolationAvailable ? tx('dominantNote') : `${settings.isolationProvider}: ${tx('notConfigured')}`}
+                note={
+                  !isolationAvailable
+                    ? `${settings.isolationProvider}: ${tx('notConfigured')}`
+                    : settings.isolationProvider === 'nearfield'
+                      ? tx('nearNote')
+                      : tx('dominantNote')
+                }
               />
               <div className="grid gap-3 sm:grid-cols-2">
                 <label className="text-[12px] text-ink-3">

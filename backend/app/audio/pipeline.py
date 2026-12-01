@@ -8,6 +8,10 @@ options the page sends; live turns run `prepare_for_stt` with the env flags (def
 changes). Isolation runs at the input's own rate, before resampling, so a 48 kHz model gets the
 full band when the input has it.
 
+The Playground's "voice isolation" switch (per call, off by default) uses `isolate_turn`: the phrase
+the page streamed while it was spoken (app/audio/live_isolation.py), else the uploaded WAV, through
+Nearfield from the call's learned state. The flags below are separate and stay off.
+
 Live flags (all off by default):
   VOICE_ISOLATION_BROWSER=1   isolate browser turns (Playground, demos) before STT
   VOICE_ISOLATION_PHONE=1     isolate phone turns (the bridge's utterances) before STT
@@ -24,6 +28,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from app.audio import isolation as iso
+from app.audio import live_isolation
 from app.audio.dsp import highpass, keep_segments, level_db, normalize_gain, resample, to_wav
 from app.audio.types import AudioProcessingResult, StageResult, VadResult
 from app.audio.vad import VADS, VadSettings
@@ -47,7 +52,7 @@ class ProcessingOptions:
     gain: bool = True
     noise_suppression: bool = False
     voice_isolation: bool = False
-    isolation_provider: str = "inworld"
+    isolation_provider: str = iso.DEFAULT_PROVIDER
     vad: str = "energy"  # energy | silero | off
     trim: bool = False  # cut the final audio down to the detected speech
     min_speech_ms: float = 250.0
@@ -259,7 +264,7 @@ def live_options(route: str) -> ProcessingOptions | None:
         gain=False,
         noise_suppression=False,  # transcribe(clean=True) still runs CleanVoice as before
         voice_isolation=isolate,
-        isolation_provider=env("VOICE_ISOLATION_PROVIDER", "inworld"),
+        isolation_provider=env("VOICE_ISOLATION_PROVIDER", iso.DEFAULT_PROVIDER),
         vad=server_vad if server_vad in ("energy", "silero") else "off",
         trim=server_vad in ("energy", "silero"),
         end_silence_ms=500.0,
@@ -307,4 +312,46 @@ async def prepare_live(wav: bytes, route: str) -> bytes:
         return to_wav(np.zeros(0, dtype=np.float32), STT_RATE)
     except Exception as err:  # noqa: BLE001
         log.warning("[audio] %s turn preprocessing failed, original audio used: %s", route, err)
+        return wav
+
+
+async def isolate_turn(wav: bytes, call_id: str, phrase: tuple[int, int] | None = None) -> bytes:
+    """
+    A Playground phrase with the page's voice isolation switch on: the phrase streamed while it was
+    spoken (`phrase` = its number and how many samples count), isolated piece by piece as it came;
+    else the uploaded WAV through Nearfield from the call's state. Never fails a turn: when isolation
+    cannot run, the original audio goes on to STT.
+    """
+    started = time.perf_counter()
+    try:
+        if phrase is not None:
+            got = await live_isolation.take(call_id, phrase[0], phrase[1])
+            if got is not None:
+                out, stage = got
+                log.info(
+                    "[audio] playground phrase isolated while spoken: %.1f s, waited %.0f ms (%s)",
+                    len(out) / iso.RATE,
+                    stage.ms,
+                    "; ".join(stage.notes),
+                )
+                return to_wav(out, iso.RATE)
+        samples, rate = decode_wav(wav)
+        out, stage = await iso.isolate(samples, rate, iso.isolation_model(), iso.isolation_post(), call_id)
+        if stage.status != "ran":
+            log.warning("[audio] playground phrase not isolated (%s): original audio used", stage.error or stage.status)
+            return wav
+        log.info(
+            "[audio] playground phrase isolated after it ended: %.1f s in %.0f ms%s (%s)",
+            len(samples) / rate if rate else 0.0,
+            stage.ms,
+            " (the stream was incomplete)" if phrase is not None else "",
+            "; ".join(stage.notes),
+        )
+        return to_wav(out, stage.sample_rate_out)
+    except Exception as err:  # noqa: BLE001
+        log.warning(
+            "[audio] playground isolation failed after %.0f ms, original audio used: %s",
+            (time.perf_counter() - started) * 1000,
+            err,
+        )
         return wav

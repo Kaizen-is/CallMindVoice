@@ -8,6 +8,11 @@ Each call/turn answers with newline-delimited JSON (see `event_stream`):
   call  → call, reply, audio…|voice:false, done      (or call, done: no greeting)
   turn  → heard, filler?, reply, audio…, more…, final, detail, done
           (error {code: stt} when the recogniser fails; error {code: server} on a crash)
+  listen → 204 (one piece of the phrase being spoken, isolated as it arrives) or 409 {error}
+
+Voice isolation (the page's switch, form field `isolation=1`): the phrase goes through Nearfield
+before STT (app/audio/pipeline.py `isolate_turn`). While the caller speaks the page streams it to
+/listen; the turn then names it (`phraseSeq`, `phraseSamples`) and only its last ~50 ms are left.
 """
 
 import json
@@ -18,6 +23,8 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.datastructures import UploadFile
 
+from app.audio import isolation as iso
+from app.audio import live_isolation
 from app.auth import LoggedIn
 from app.engine.conversation import run_turn
 from app.jscompat import js_round, js_trim, utf16_slice
@@ -32,6 +39,7 @@ from app.playground import (
     turn_detail,
 )
 from app.playground_voice import (
+    Isolation,
     Send,
     Signal,
     SpeakAsWritten,
@@ -52,6 +60,7 @@ from app.playground_voice import (
 from app.rag.text import detect_language
 from app.speech.numbers import uzbek_numbers_to_digits
 from app.speech.vocabulary import recognition_words
+from app.speech.wav import pcm16_to_float
 
 router = APIRouter(prefix="/playground")
 
@@ -61,6 +70,22 @@ MAX_AUDIO_BYTES = 1_400_000
 
 def _error(code: str, status: int) -> JSONResponse:
     return JSONResponse({"error": code}, status_code=status)
+
+
+def _phrase(form) -> tuple[int, int] | None:  # noqa: ANN001
+    """The streamed phrase a turn names (phraseSeq, phraseSamples), when it names one."""
+    try:
+        seq, samples = int(_string(form.get("phraseSeq"))), int(_string(form.get("phraseSamples")))
+    except ValueError:
+        return None
+    return (seq, samples) if seq >= 0 and samples > 0 else None
+
+
+def _isolation(form, call_id: str) -> Isolation | None:  # noqa: ANN001
+    """The page's voice isolation switch for this phrase (None: off, or the model is not installed)."""
+    if _string(form.get("isolation")) != "1" or not iso.nearfield_ready():
+        return None
+    return Isolation(call_id, _phrase(form))
 
 
 def _string(value: object) -> str:
@@ -140,10 +165,14 @@ async def turn(request: Request, session: LoggedIn) -> Response:
     fast = _string(form.get("legacy")) != "1"
     stt = stt_pick(form.get("sttEngine"))
     wav = await audio.read() if has_audio else b""  # type: ignore[union-attr]
+    # The switch on: the words come from the isolated audio, never from the raw microphone's stream.
+    isolation = _isolation(form, call_id) if has_audio else None
+    if isolation is not None:
+        streamed = ""
     if prefetch:
         if not has_audio:
             return _error("bad_audio", 400)
-        prefetch_heard(call_id, wav, lang, stt, recognition_words(tenant_id, saved))
+        prefetch_heard(call_id, wav, lang, stt, recognition_words(tenant_id, saved), isolation)
         return Response(status_code=202)
     pick = voice_pick(saved, form.get("ttsEngine"), form.get("voice"))
     agent = speaking_agent(saved, pick)
@@ -168,7 +197,7 @@ async def turn(request: Request, session: LoggedIn) -> Response:
                 heard = (
                     {"text": uzbek_numbers_to_digits(streamed), "engine": "local", "language": lang}
                     if streamed
-                    else await heard_in(call_id, wav, lang, stt, recognition_words(tenant_id, saved))
+                    else await heard_in(call_id, wav, lang, stt, recognition_words(tenant_id, saved), isolation)
                 )
             except Exception as err:  # noqa: BLE001
                 # The recogniser failed (down, unreachable, bad key): say so plainly, so the page
@@ -238,6 +267,37 @@ async def turn(request: Request, session: LoggedIn) -> Response:
     return event_stream(work)
 
 
+# A piece of a phrase streamed while the caller speaks: a quarter second of 16 kHz PCM is 8 KB.
+MAX_PIECE_BYTES = 64_000
+
+
+@router.post("/listen")
+async def listen(request: Request, session: LoggedIn) -> Response:
+    """
+    The caller is speaking with voice isolation on: one piece of their phrase (16 kHz mono 16-bit
+    PCM), isolated as it arrives so the turn does not wait for it (app/audio/live_isolation.py).
+    `seq` numbers the phrase in the call, `offset` is the samples sent before this piece (0 starts
+    the phrase). 204 when taken; otherwise 409 with why, and the turn then uses its uploaded WAV.
+    """
+    try:
+        form = await request.form()
+        seq, offset = int(_string(form.get("seq"))), int(_string(form.get("offset")))
+    except Exception:  # noqa: BLE001
+        return _error("bad_request", 400)
+    audio = form.get("audio")
+    call_id = _string(form.get("callId"))
+    if not isinstance(audio, UploadFile) or not 0 < (audio.size or 0) <= MAX_PIECE_BYTES or seq < 0 or offset < 0:
+        return _error("bad_audio", 400)
+    tenant_id = session.tenant["id"]
+    if offset == 0:  # the phrase starts: the call is checked once, later pieces must match it
+        owned = owned_playground_call(tenant_id, call_id)
+        if not owned or owned["ended_at"]:
+            return _error("ended", 410)
+    pcm = await audio.read()
+    problem = await live_isolation.feed(call_id, tenant_id, seq, offset, pcm16_to_float(pcm[: len(pcm) - len(pcm) % 2]))
+    return Response(status_code=204) if problem is None else _error(problem, 409)
+
+
 @router.post("/end")
 async def end(request: Request, session: LoggedIn) -> Response:
     """Hang up: end and bill the call once. The body is parsed by hand, as the unload beacon may garble it."""
@@ -249,4 +309,7 @@ async def end(request: Request, session: LoggedIn) -> Response:
         pass
     if call_id:
         close_playground_call(session.tenant["id"], call_id)
+        # What isolation learned about the caller lives for this call only.
+        iso.forget(call_id)
+        live_isolation.forget(call_id)
     return Response(status_code=204)

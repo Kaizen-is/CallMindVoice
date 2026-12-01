@@ -46,9 +46,12 @@ def silence(ms: float, rate: int = RATE, noise: float = 0.002) -> np.ndarray:
 def _reset_audio(monkeypatch) -> Iterator[None]:  # noqa: ANN001
     for key in (
         "VOICE_ISOLATION_URL", "VOICE_ISOLATION_PROVIDER", "VOICE_ISOLATION_BROWSER", "VOICE_ISOLATION_PHONE",
-        "VOICE_ISOLATION_FALLBACK", "SERVER_VAD", "SILERO_VAD_MODEL", "AUDIO_LAB",
+        "VOICE_ISOLATION_FALLBACK", "SERVER_VAD", "SILERO_VAD_MODEL", "AUDIO_LAB", "NEARFIELD_QUALITY",
+        "NEARFIELD_POST",
     ):  # fmt: skip
         monkeypatch.delenv(key, raising=False)
+    # No isolation model unless a test asks for one (onnxruntime may or may not be installed).
+    monkeypatch.setenv("NEARFIELD_MODEL", "off")
     set_silero_session(None, "")
     store.clear()
     yield
@@ -169,7 +172,13 @@ def test_isolation_runs_at_the_model_rate_and_reports_timing(monkeypatch) -> Non
     isolator(handler)
     x = voice(800, rate=48000)
     result = asyncio.run(
-        run_pipeline(x, 48000, ProcessingOptions(voice_isolation=True, highpass=False, gain=False, vad="off"))
+        run_pipeline(
+            x,
+            48000,
+            ProcessingOptions(
+                voice_isolation=True, isolation_provider="inworld", highpass=False, gain=False, vad="off"
+            ),
+        )
     )
     stage = result.stage("voice_isolation")
     assert seen == {"rate": 48000, "path": "/isolate"}
@@ -182,7 +191,9 @@ def test_isolation_runs_at_the_model_rate_and_reports_timing(monkeypatch) -> Non
 def test_low_rate_input_is_flagged_not_passed_off_as_full_band(monkeypatch) -> None:  # noqa: ANN001
     monkeypatch.setenv("VOICE_ISOLATION_URL", "http://isolator.test")
     isolator(lambda request: httpx.Response(200, content=to_wav(np.zeros(48000, np.float32), 48000)))
-    result = asyncio.run(run_pipeline(voice(500, rate=8000), 8000, ProcessingOptions(voice_isolation=True)))
+    result = asyncio.run(
+        run_pipeline(voice(500, rate=8000), 8000, ProcessingOptions(voice_isolation=True, isolation_provider="inworld"))
+    )
     notes = " ".join(result.stage("voice_isolation").notes)
     assert "not restored" in notes and "telephone" in notes
 
@@ -191,7 +202,8 @@ def test_a_failing_isolator_falls_back_to_the_original(monkeypatch) -> None:  # 
     monkeypatch.setenv("VOICE_ISOLATION_URL", "http://isolator.test")
     isolator(lambda request: httpx.Response(500, text="boom"))
     x = voice(500)
-    result = asyncio.run(run_pipeline(x, RATE, ProcessingOptions(voice_isolation=True, highpass=False, gain=False)))
+    opts = ProcessingOptions(voice_isolation=True, isolation_provider="inworld", highpass=False, gain=False)
+    result = asyncio.run(run_pipeline(x, RATE, opts))
     stage = result.stage("voice_isolation")
     assert stage.status == "failed" and stage.error == "isolator_500"
     assert np.allclose(result.samples, x, atol=1e-4)
@@ -265,13 +277,22 @@ def test_the_lab_needs_a_login(data_dir) -> None:  # noqa: ANN001
 def test_capabilities_say_what_is_really_available(api) -> None:  # noqa: ANN001
     caps = api.get("/audio/capabilities").json()
     assert caps["noiseSuppression"]["available"] is False
-    assert caps["voiceIsolation"][0] == {
-        "id": "inworld",
-        "model": "inworld/voice-isolator",
-        "nativeRates": [48000],
-        "available": False,
-        "kind": "dominant_speaker",
-    }
+    assert caps["voiceIsolation"] == [
+        {
+            "id": "nearfield",
+            "model": "nearfield-v2.3-best",
+            "nativeRates": [16000],
+            "available": False,  # NEARFIELD_MODEL=off here
+            "kind": "near_voice",
+        },
+        {
+            "id": "inworld",
+            "model": "inworld/voice-isolator",
+            "nativeRates": [48000],
+            "available": False,
+            "kind": "dominant_speaker",
+        },
+    ]
     assert {v["id"]: v["available"] for v in caps["vad"]} == {"energy": True, "silero": False}
 
 

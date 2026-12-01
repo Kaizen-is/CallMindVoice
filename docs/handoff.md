@@ -56,7 +56,7 @@ systemctl --user restart callmind-api.service
 Building in the live folder replaces the assets the running site serves, so the
 build and the restart must run back to back (one command). Check a build first in
 a separate copy of the repo. When `backend/pyproject.toml` dependencies change:
-`~/callmind/backend/.venv/bin/pip install -e "backend[zipformer]"` before restarting the API.
+`~/callmind/backend/.venv/bin/pip install -e "backend[zipformer,vad]"` before restarting the API.
 
 **Local (Windows PC)**: see section 7.
 
@@ -121,7 +121,7 @@ call, live Zipformer) — all passing.
 (`@anthropic-ai/sdk`, `mammoth`, `unpdf`). In this order:
 
 ```bash
-cd ~/callmind && git pull && backend/.venv/bin/pip install -e "backend[zipformer]"
+cd ~/callmind && git pull && backend/.venv/bin/pip install -e "backend[zipformer,vad]"
 ```
 ```bash
 systemctl --user restart callmind-api.service && curl -s http://127.0.0.1:8100/readyz
@@ -310,9 +310,13 @@ database; `CALLMIND_DOTENV=0`). With the API running locally, the site's
    more for live calls, and whether there will be a production URL (today's is `-test`).
 4. Audio pipeline and turn gating (25 Nov, `docs/audio-pipeline.md`): background speech
    while the agent thinks no longer cancels or becomes a turn — in `bridge.py` only, so
-   the phone gets it with the switch in item 1. Voice isolation (Inworld sidecar) and
-   Silero VAD are wired up but need installing; then measure with real recordings in the
-   STT page's Audio Processing Lab.
+   the phone gets it with the switch in item 1. Silero VAD is wired up but needs installing.
+   Voice isolation (1 Dec): Nearfield v2.3 (from Sardorbek's `develop`, isolation only, not his
+   tap-to-speak / speaker check / browser gate) is the STT lab's isolation provider and the
+   Playground's "Ovozni ajratish" switch (off by default, per browser): each phrase is
+   streamed to `/playground/listen` while spoken and isolated as it comes (~12 ms left at the
+   end, measured on the server). Needs `onnxruntime` (the `vad` extra); without it the switch
+   is not shown. Still to try with real people in the office.
 5. Small parity gap, harmless today: the Playground, speech, live, demo and voices routes
    read the **last** value of a repeated form field or query parameter where the
    TypeScript read the first (the phone routes were fixed on 18 Nov). The pages never

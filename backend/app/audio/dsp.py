@@ -40,6 +40,21 @@ def to_wav(samples: np.ndarray, sample_rate: int) -> bytes:
     return header + pcm
 
 
+def speech_level_db(samples: np.ndarray, rate: int, frame_ms: float = 20.0, quantile: float = 0.9) -> float:
+    """
+    How loud the voice in a clip is: the 90th percentile of 20 ms frame levels (dBFS, -120 for
+    silence). Unlike `level_db`, pauses and padding around a short word do not pull it down.
+    """
+    n = max(1, int(rate * frame_ms / 1000))
+    frames = len(samples) // n
+    if frames == 0:
+        return level_db(samples)
+    x = samples[: frames * n].astype(np.float64).reshape(frames, n)
+    rms = np.sqrt(np.mean(np.square(x), axis=1))
+    db = np.where(rms > 1e-6, 20 * np.log10(np.maximum(rms, 1e-12)), -120.0)
+    return float(np.quantile(db, quantile))
+
+
 def level_db(samples: np.ndarray) -> float:
     """RMS level in dBFS (-120 for silence)."""
     if not len(samples):

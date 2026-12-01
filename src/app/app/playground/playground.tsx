@@ -128,6 +128,9 @@ function legacyVoice(): boolean {
   return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('legacy') === '1';
 }
 
+/** This browser's voice isolation switch (the Playground). */
+const ISOLATION_KEY = 'callmind.playground.isolation';
+
 /** A voice-call endpoint (`/playground/call`, `/playground/turn`…), served by the Python backend. */
 function callApi(path: string): string {
   return `/api${path}`;
@@ -191,13 +194,38 @@ export function Playground({
   agentEngines?: Record<string, string>;
   /** Agents set to an ElevenLabs model in the agent editor: their model and voice, by agent id. */
   agentVoices?: Record<string, { engine: string; voice: string }>;
-  speech: { stt: Record<SttChoice, boolean>; tts: Record<TtsChoice, boolean>; streamUrl: string | null };
+  speech: {
+    stt: Record<SttChoice, boolean>;
+    tts: Record<TtsChoice, boolean>;
+    streamUrl: string | null;
+    /** The voice isolation switch can be offered: the Nearfield model runs on the server. */
+    isolation?: boolean;
+  };
 }) {
   const router = useRouter();
   const toast = useToast();
   const t = translator(locale);
   // Which STT/TTS engines the turns use — the model buttons by the voice and under the call button.
   const { sttEngine, setSttEngine, ttsEngine, setTtsEngine } = useModelChoice(speech.stt, speech.tts);
+  // Voice isolation (Nearfield, on the server): off by default, remembered in this browser.
+  const [isolationOn, setIsolationOn] = useState(false);
+  useEffect(() => {
+    try {
+      setIsolationOn(localStorage.getItem(ISOLATION_KEY) === '1');
+    } catch {
+      /* storage blocked: stays off */
+    }
+  }, []);
+  const toggleIsolation = () =>
+    setIsolationOn((on) => {
+      try {
+        localStorage.setItem(ISOLATION_KEY, on ? '0' : '1');
+      } catch {
+        /* storage blocked: this page only */
+      }
+      return !on;
+    });
+  const isolating = isolationOn && speech.isolation === true;
   const sttOn = speech.stt[sttEngine];
   const ttsOn = speech.tts[ttsEngine];
   // Whose voices speak: our own TTS (Laylo, Isomiddin, clones), the chosen
@@ -319,6 +347,8 @@ export function Playground({
     async () => {},
   );
   const callPrefetchRef = useRef<(recording: RecordingResult) => void>(() => {});
+  /** One piece of the phrase being spoken, to the server that isolates it as it comes (204: taken). */
+  const postPhrasePieceRef = useRef<(seq: number, offset: number, pcm: Blob) => Promise<boolean>>(async () => false);
 
   /** Stop the agent mid-word and forget the turn that was speaking. */
   const silenceAgent = () => {
@@ -345,6 +375,9 @@ export function Playground({
     sessionIsActive,
     setMuted: setMicMuted,
   } = useVoiceSession({
+    // Voice isolation on: each phrase is streamed to the server while spoken and isolated as it comes.
+    streamPhrases: isolating,
+    postPhrasePiece: speech.isolation ? (seq, offset, pcm) => postPhrasePieceRef.current(seq, offset, pcm) : undefined,
     onUtterance: (recording, _turn, timing) => callUtteranceRef.current(recording, timing),
     onSpeculate: (recording) => callPrefetchRef.current(recording),
     onBargeIn: () => {
@@ -367,7 +400,8 @@ export function Playground({
     url: speech.streamUrl,
     engine: sttEngine,
     language: speechLang,
-    active: LIVE_STT.has(sttEngine) && speech.stt[sttEngine] && isSessionActive && !muted,
+    // Off with voice isolation: words from the raw microphone would include the voices it removes.
+    active: LIVE_STT.has(sttEngine) && speech.stt[sttEngine] && isSessionActive && !muted && !isolating,
   });
   // The agent's own voice is not the caller's words; drop it between turns — when the agent
   // starts, and again when it has finished (its echo may have been streamed meanwhile).
@@ -682,11 +716,21 @@ export function Playground({
   /* ── the voice call (see the note at `outRef`) ─────────────────── */
 
   /** The fields every call request carries: who, which language, which engines and voice. */
-  const callForm = (wav: Blob, streamedText = '') => {
+  const callForm = (wav: Blob, streamedText = '', phrase?: { seq: number; samples: number }) => {
     const form = new FormData();
-    // Streaming Zipformer already has the words: send them, not the audio.
-    if (streamedText) form.append('text', streamedText);
-    else form.append('audio', wav, 'speech.wav');
+    if (isolating) {
+      // Voice isolation: the server isolates the audio (the phrase streamed while spoken, else this
+      // recording) and transcribes what is left.
+      form.append('isolation', '1');
+      form.append('audio', wav, 'speech.wav');
+      if (phrase) {
+        form.append('phraseSeq', String(phrase.seq));
+        form.append('phraseSamples', String(phrase.samples));
+      }
+    } else if (streamedText) {
+      // Streaming Zipformer already has the words: send them, not the audio.
+      form.append('text', streamedText);
+    } else form.append('audio', wav, 'speech.wav');
     form.append('callId', callIdRef.current ?? '');
     form.append('lang', speechLang);
     form.append('sttEngine', sttEngine);
@@ -845,18 +889,32 @@ export function Playground({
   };
 
   /** Zipformer is streaming the call: the words exist as they are spoken. */
-  const streamingStt = () => LIVE_STT.has(sttEngine) && live.connected;
+  const streamingStt = () => LIVE_STT.has(sttEngine) && live.connected && !isolating;
   /** How long to wait for a streaming model's last words once the phrase ends. */
   const liveFinishMs = finishWaitMs(sttEngine);
 
-  /** The caller paused: send the phrase ahead so it is already being transcribed. */
-  callPrefetchRef.current = ({ wav, durationSec, rms }) => {
-    if (streamingStt()) return; // nothing to prefetch: the transcript is already live
-    if (callPhaseRef.current !== 'live' || !callIdRef.current || durationSec < 0.3 || rms < 0.0015 || wav.size <= 44) return;
-    void fetch(callApi('/playground/turn?prefetch=1'), { method: 'POST', body: callForm(wav) }).catch(() => {});
+  postPhrasePieceRef.current = async (seq, offset, pcm) => {
+    const id = callIdRef.current;
+    if (!id || !isolating) return false;
+    const form = new FormData();
+    form.append('callId', id);
+    form.append('seq', String(seq));
+    form.append('offset', String(offset));
+    form.append('audio', pcm, 'piece.pcm');
+    const res = await fetch(callApi('/playground/listen'), { method: 'POST', body: form }).catch(() => null);
+    return res?.status === 204;
   };
 
-  callUtteranceRef.current = async ({ wav, durationSec, rms }, timing) => {
+  /** The caller paused: send the phrase ahead so it is already being transcribed. */
+  callPrefetchRef.current = ({ wav, durationSec, rms, phrase }) => {
+    if (streamingStt()) return; // nothing to prefetch: the transcript is already live
+    if (callPhaseRef.current !== 'live' || !callIdRef.current || durationSec < 0.3 || rms < 0.0015 || wav.size <= 44) return;
+    void fetch(callApi('/playground/turn?prefetch=1'), { method: 'POST', body: callForm(wav, '', phrase) }).catch(
+      () => {},
+    );
+  };
+
+  callUtteranceRef.current = async ({ wav, durationSec, rms, phrase }, timing) => {
     // A cough, a click, or a phrase while the line is still connecting.
     if (callPhaseRef.current !== 'live' || !callIdRef.current || durationSec < 0.3 || rms < 0.0015 || wav.size <= 44) {
       if (callPhaseRef.current === 'live') resumeListening();
@@ -886,7 +944,7 @@ export function Playground({
       try {
         res = await fetch(callApi('/playground/turn'), {
           method: 'POST',
-          body: callForm(wav, streamedText),
+          body: callForm(wav, streamedText, phrase),
           signal: controller.signal,
         });
       } catch {
@@ -1399,6 +1457,25 @@ export function Playground({
                       </button>
                     );
                   })}
+                  {speechLang === 'uz' && speech.isolation && (
+                    // Voice isolation before STT (Nearfield on the server); can be switched mid-call.
+                    <button
+                      type="button"
+                      onClick={toggleIsolation}
+                      aria-pressed={isolationOn}
+                      title={t('play.isolationHint', 'Before speech recognition, turns down voices farther from your microphone (Nearfield).')}
+                      className={cn(
+                        'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors',
+                        isolationOn ? 'bg-brand text-white shadow-e1' : 'bg-surface-3 text-ink-2 hover:text-ink',
+                      )}
+                    >
+                      <span
+                        aria-hidden
+                        className={cn('h-1.5 w-1.5 rounded-full', isolationOn ? 'bg-white' : 'bg-ink-3')}
+                      />
+                      {t('play.isolation', 'Voice isolation')}
+                    </button>
+                  )}
                   {speechLang === 'uz' ? (
                     // Which recogniser hears Uzbek: our own model, GAPI, the in-app
                     // streaming Zipformer or gemini-3.5.

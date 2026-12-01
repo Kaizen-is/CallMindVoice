@@ -35,6 +35,11 @@ dependencies = [
 zipformer = [
   "sherpa-onnx>=2.0",
 ]
+# Nearfield voice isolation (models/nearfield): the Playground's switch and the STT lab. Without it
+# the switch is not offered and the lab says the model is not installed.
+vad = [
+  "onnxruntime>=1.18",
+]
 dev = [
   "pytest>=8",
   "ruff>=0.5",

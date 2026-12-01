@@ -30,7 +30,7 @@ the client that calls this API.
 ```bash
 cd backend
 python3 -m venv .venv
-.venv/bin/pip install -e ".[dev,zipformer]"
+.venv/bin/pip install -e ".[dev,zipformer,vad]"
 .venv/bin/pytest                  # tests use a throwaway copy of the schema, never data/ovoz.db
 .venv/bin/ruff check .
 .venv/bin/uvicorn app.main:app --reload --port 8100   # local run, against data/ovoz.db
@@ -99,7 +99,7 @@ busy machine run it on its own.
 First time:
 
 ```bash
-cd ~/callmind/backend && python3 -m venv .venv && .venv/bin/pip install -e ".[zipformer]"
+cd ~/callmind/backend && python3 -m venv .venv && .venv/bin/pip install -e ".[zipformer,vad]"
 .venv/bin/alembic stamp 0001_baseline          # once: marks the existing database
 cp deploy/callmind-api.service deploy/callmind-bridge.service ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now callmind-api.service

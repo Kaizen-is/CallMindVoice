@@ -29,6 +29,8 @@ const TEXT = {
     effectiveRate: 'STT ga yuboriladigan chastota',
     browserNote:
       'Brauzerning AEC/NS/AGC si faqat jonli qo‘ng‘iroqlarda ishlaydi. Bu yerda yozuv xom olinadi (faqat AGC yoqiq). Fayllar serverda qayta ishlanadi.',
+    nearNote:
+      'Nearfield mikrofonga eng yaqin ovozni saqlaydi, uzoqroqdagi ovozlarni ~16 dB pasaytiradi (butunlay o‘chirmaydi). Bir xil masofadagi ikki ovozni ajrata olmaydi. 16 kHz da ishlaydi.',
     dominantNote:
       'Ovozni ajratish eng kuchli ovozni saqlaydi; u qo‘ng‘iroq qiluvchini aniqlamaydi. Ikkinchi odam balandroq gapirsa, o‘sha saqlanishi mumkin.',
     duration: 'Davomiyligi',
@@ -101,6 +103,8 @@ const TEXT = {
     effectiveRate: 'Частота для STT',
     browserNote:
       'AEC/NS/AGC браузера работают только в живых звонках. Здесь запись сырая (включён только AGC). Файлы обрабатываются на сервере.',
+    nearNote:
+      'Nearfield оставляет голос, ближайший к микрофону, и приглушает дальние голоса на ~16 дБ (не до нуля). Два голоса на одном расстоянии не разделяет. Работает на 16 кГц.',
     dominantNote:
       'Выделение голоса оставляет самый сильный голос и не определяет звонящего. Если второй человек громче, может остаться он.',
     duration: 'Длительность',
@@ -173,6 +177,8 @@ const TEXT = {
     effectiveRate: 'Rate sent to STT',
     browserNote:
       'Browser AEC/NS/AGC apply to live calls only. Recordings here are raw (AGC on). Files are processed on the server.',
+    nearNote:
+      'Nearfield keeps the voice nearest the microphone and turns farther voices down by ~16 dB (not to nothing). It cannot separate two voices at the same distance. Runs at 16 kHz.',
     dominantNote:
       'Voice isolation keeps the strongest voice; it does not identify the caller. If someone else is louder, they may be the one kept.',
     duration: 'Duration',

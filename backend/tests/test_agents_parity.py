@@ -87,6 +87,7 @@ def _as_recorded(view: dict[str, Any]) -> dict[str, Any]:
     view.pop("geminiVoices", None)
     if isinstance(view.get("speech"), dict):
         view["speech"].pop("gemini", None)  # the TTS page's Gemini readiness (Google's key)
+        view["speech"].pop("isolation", None)  # the Playground's voice isolation switch (1 Dec 2026)
     stt = view.get("speech", {}).get("stt") if isinstance(view.get("speech"), dict) else None
     if isinstance(stt, dict):
         stt.pop("gemini_live", None)

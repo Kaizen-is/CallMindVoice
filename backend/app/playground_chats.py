@@ -9,6 +9,7 @@ from typing import Any
 
 from app import db
 from app.agent_studio import agent_by_id
+from app.audio.isolation import nearfield_ready
 from app.auth import Session
 from app.bank_agent import ensure_bank_agent
 from app.catalog import VOICES
@@ -200,6 +201,8 @@ def playground_page(session: Session) -> dict[str, Any]:
             "tts": tts_engines(),
             # Live words: the in-app Zipformer model, or a streaming cloud model (/api/speech/live).
             "streamUrl": "/api/speech/live" if stt_engines()["local"] or live_any() else None,
+            # The page's voice isolation switch: shown when the Nearfield model can run here.
+            "isolation": nearfield_ready(),
         },
         "agents": agents,
         "elevenVoices": [{"id": v["id"], "name": v["name"]} for v in ELEVEN_VOICES],

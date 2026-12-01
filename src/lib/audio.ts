@@ -14,6 +14,8 @@ export interface RecordingResult {
   rms: number;
   /** The recorder's own encoded audio (WebM/Opus, browser rate), before any processing here. */
   encoded?: Blob;
+  /** The same phrase as streamed to the server while spoken (src/lib/voice/phrase-stream.ts). */
+  phrase?: { seq: number; samples: number };
 }
 
 /** Decoded 16 kHz mono samples, before trimming and normalising. */
