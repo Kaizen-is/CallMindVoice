@@ -50,8 +50,10 @@ def _reset_audio(monkeypatch) -> Iterator[None]:  # noqa: ANN001
         "NEARFIELD_POST",
     ):  # fmt: skip
         monkeypatch.delenv(key, raising=False)
-    # No isolation model unless a test asks for one (onnxruntime may or may not be installed).
+    # No isolation or VAD model unless a test asks for one (both are in the repo; onnxruntime may or
+    # may not be installed).
     monkeypatch.setenv("NEARFIELD_MODEL", "off")
+    monkeypatch.setenv("SILERO_VAD_MODEL", "off")
     set_silero_session(None, "")
     store.clear()
     yield

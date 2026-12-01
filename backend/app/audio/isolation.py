@@ -126,13 +126,32 @@ RATE = nearfield.SR
 CALL_TTL_S = 30 * 60
 MAX_CALLS = 2000
 MIN_PRIME_SPEECH_DB = -50.0  # a first phrase quieter than this teaches the model nothing
+# A phrase whose voice, after isolation, is this far below the caller's own voice in the call is
+# the room (a colleague further away, turned down but not to nothing), not the caller.
+BACKGROUND_BELOW_CALLER_DB = 15.0
 
 _calls: OrderedDict[str, tuple[nearfield.Snapshot, float]] = OrderedDict()
 _calls_lock = threading.Lock()
+_last: OrderedDict[str, dict] = OrderedDict()  # what isolation did on each call's last phrase
 # The caller's voice level after isolation, per call and per source: "clip" (the uploaded phrase,
 # which the browser levels up to 8x) and "stream" (the raw microphone, isolated while they speak)
 # are not comparable with each other.
 _caller_db: dict[tuple[str, str], float] = {}
+
+
+def background_below_db() -> float | None:
+    """VOICE_ISOLATION_BACKGROUND_DB (default 15; 0 or off: never call a phrase background)."""
+    raw = env("VOICE_ISOLATION_BACKGROUND_DB", str(BACKGROUND_BELOW_CALLER_DB)).strip().lower()
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def is_background(stage: StageResult) -> bool:
+    limit = background_below_db()
+    return limit is not None and stage.below_caller_db is not None and stage.below_caller_db >= limit
 
 
 def isolation_model() -> str:
@@ -201,8 +220,9 @@ def call_state(
 ) -> None:
     """
     After a call's phrase was isolated: the first phrase primes the call (model state and the
-    caller's voice level); a later one is measured against that level (`below_caller_db`, shown in
-    the log only). Changes are held during a prefetch (app/audio/callstate.py).
+    caller's voice level); a later one is measured against that level (`below_caller_db`: far
+    below it, the phrase is the room, `is_background`). Changes are held during a prefetch and
+    until the phrase is accepted (app/audio/callstate.py).
     """
     if not call_id:
         return
@@ -225,13 +245,52 @@ def call_state(
 def forget(call_id: str) -> None:
     with _calls_lock:
         _calls.pop(call_id, None)
+        _last.pop(call_id, None)
+        _drop_levels(call_id)
+
+
+def unprime(call_id: str) -> None:
+    """Forget the call's learned state and caller level (not its report): the next phrase primes it again."""
+    with _calls_lock:
+        _calls.pop(call_id, None)
         _drop_levels(call_id)
 
 
 def reset() -> None:
     with _calls_lock:
         _calls.clear()
+        _last.clear()
         _caller_db.clear()
+
+
+def note(call_id: str, stage: StageResult) -> None:
+    """Remember what isolation did on this call's phrase, for the page (held during a prefetch)."""
+    info = {
+        "status": stage.status,
+        "model": stage.model,
+        "ms": round(stage.ms),
+        "levelInDb": None if stage.level_in_db is None else round(stage.level_in_db, 1),
+        "levelOutDb": None if stage.level_out_db is None else round(stage.level_out_db, 1),
+        "continued": "call state: continued" in stage.notes,
+        "streamed": any(n.startswith("streamed while spoken") for n in stage.notes),
+        "belowCallerDb": None if stage.below_caller_db is None else round(stage.below_caller_db, 1),
+        "background": is_background(stage),
+        "error": stage.error,
+    }
+
+    def remember() -> None:
+        with _calls_lock:
+            _last[call_id] = info
+            _last.move_to_end(call_id)
+            while len(_last) > MAX_CALLS:
+                _last.popitem(last=False)
+
+    callstate.report(remember)
+
+
+def last_turn(call_id: str) -> dict | None:
+    with _calls_lock:
+        return _last.get(call_id)
 
 
 def primed(call_id: str) -> bool:

@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from app import playground_voice as pv
-from app.audio import callstate, nearfield
+from app.audio import acceptance, callstate, nearfield, speaker
 from app.audio import isolation as iso
 from app.audio import live_isolation as live
 from app.audio.dsp import level_db, to_wav
@@ -32,13 +32,21 @@ def _fresh(monkeypatch) -> Iterator[None]:  # noqa: ANN001
         monkeypatch.delenv(key, raising=False)
     if not nearfield.available(nearfield.DEFAULT_MODEL):
         pytest.skip("models/nearfield missing")
+    # Isolation here; the speaker check after it has its own tests (test_speaker_check.py,
+    # test_acceptance.py), so these run without its model unless a test asks for it.
+    monkeypatch.setenv("SPEAKER_MODEL", "off")
+    monkeypatch.setenv("SILERO_VAD_MODEL", "off")
     iso.reset()
     live.reset()
+    speaker.reset()
+    acceptance.reset()
     for state in (pv._busy, pv._heard):
         state.clear()
     yield
     iso.reset()
     live.reset()
+    speaker.reset()
+    acceptance.reset()
 
 
 def person(seconds: float, f0: float = 140.0, seed: int = 1, rms: float = 0.06) -> np.ndarray:
@@ -200,6 +208,53 @@ def test_listen_and_a_turn_that_names_the_phrase(api, sql, monkeypatch) -> None:
     # Hang-up forgets what was learned.
     api.post("/playground/end", json={"callId": call_id})
     assert not iso.primed(call_id)
+
+
+def benchmark_voice(name: str) -> np.ndarray:
+    from app.config import REPO_ROOT
+
+    x, rate = decode_wav((REPO_ROOT / "benchmarks" / "stt-uz" / f"{name}.wav").read_bytes())
+    assert rate == RATE
+    return (x / max(1e-9, float(np.sqrt(np.mean(x**2)))) * 0.08).astype(np.float32)
+
+
+def test_with_the_switch_a_colleague_after_the_caller_is_nothing_heard(api, sql, monkeypatch) -> None:  # noqa: ANN001, F811
+    # The real models (Nearfield, Silero, TitaNet) on real people reading Uzbek: the caller's first
+    # two phrases teach and confirm their voice, then a colleague's phrase reaches STT as silence.
+    pytest.importorskip("sherpa_onnx")
+    monkeypatch.delenv("SPEAKER_MODEL", raising=False)
+    monkeypatch.delenv("SILERO_VAD_MODEL", raising=False)
+    if not speaker.available():
+        pytest.skip("models/speaker missing")
+    call_id = _open_call(api, _seed_agent(sql))
+    caller, colleague = benchmark_voice("03"), benchmark_voice("08")
+    third = len(caller) // 3
+    lengths: list[int] = []
+
+    async def transcribe(audio: bytes, **kw):  # noqa: ANN003
+        samples, _ = decode_wav(audio)
+        lengths.append(len(samples))
+        return {"text": "Salom" if len(samples) else "", "engine": "local", "language": "uz"}
+
+    monkeypatch.setattr(pv, "transcribe", transcribe)
+    form = {"callId": call_id, "lang": "uz", "sttEngine": "local", "isolation": "1"}
+
+    def turn(x: np.ndarray) -> str:
+        pad = np.zeros(RATE // 5, np.float32)
+        audio = {"audio": ("speech.wav", to_wav(np.concatenate([pad, x, pad]), RATE), "audio/wav")}
+        events = _events(api.post("/playground/turn", data=form, files=audio))
+        assert events[0]["t"] == "heard", events
+        return events[0]["text"]
+
+    assert turn(caller[:third]) == "Salom"  # learned (a candidate)
+    assert turn(caller[third : 2 * third]) == "Salom"  # the same voice: confirmed
+    assert speaker.reference(call_id) == "confirmed"
+    assert turn(colleague[RATE : RATE * 4]) == ""  # someone else: nothing heard
+    assert lengths[-1] == 0 and acceptance.last(call_id).reason == "not_the_caller"
+    assert turn(caller[2 * third :]) == "Salom"  # and the caller still is
+    # Hang-up forgets the voiceprint with the rest.
+    api.post("/playground/end", json={"callId": call_id})
+    assert speaker.reference(call_id) == "none" and acceptance.last(call_id) is None
 
 
 def test_the_playground_view_offers_the_switch_only_with_the_model(monkeypatch) -> None:  # noqa: ANN001

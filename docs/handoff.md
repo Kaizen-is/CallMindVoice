@@ -310,13 +310,19 @@ database; `CALLMIND_DOTENV=0`). With the API running locally, the site's
    more for live calls, and whether there will be a production URL (today's is `-test`).
 4. Audio pipeline and turn gating (25 Nov, `docs/audio-pipeline.md`): background speech
    while the agent thinks no longer cancels or becomes a turn — in `bridge.py` only, so
-   the phone gets it with the switch in item 1. Silero VAD is wired up but needs installing.
-   Voice isolation (1 Dec): Nearfield v2.3 (from Sardorbek's `develop`, isolation only, not his
-   tap-to-speak / speaker check / browser gate) is the STT lab's isolation provider and the
-   Playground's "Ovozni ajratish" switch (off by default, per browser): each phrase is
-   streamed to `/playground/listen` while spoken and isolated as it comes (~12 ms left at the
-   end, measured on the server). Needs `onnxruntime` (the `vad` extra); without it the switch
-   is not shown. Still to try with real people in the office.
+   the phone gets it with the switch in item 1. Silero VAD (`models/silero-vad`) is in the
+   repository; the server VAD (`SERVER_VAD`) stays off.
+   Voice isolation (1 Dec): Nearfield v2.3 (from Sardorbek's `develop`) is the STT lab's
+   isolation provider and the Playground's "Ovozni ajratish" switch (off by default, per
+   browser): each phrase is streamed to `/playground/listen` while spoken and isolated as it
+   comes (~12 ms left at the end, measured on the server). Then his acceptance decision
+   (`app/audio/acceptance.py`): a phrase far below the caller's level after isolation, or in
+   another voice than the caller's (speaker check, `app/audio/speaker.py`, TitaNet small in
+   `models/speaker`, learned from the call's own phrases, memory only), is nothing heard.
+   Hands-free only: not his tap-to-speak, interruption voice check or browser gate (those
+   change `use-voice-session.ts`). Weak spot, measured with his replay: room talk BEFORE the
+   caller's first phrase can become "the caller". Needs `onnxruntime` (the `vad` extra) and
+   `sherpa-onnx` (the `zipformer` extra); one journal line per phrase (`[voice] ...`).
 5. Small parity gap, harmless today: the Playground, speech, live, demo and voices routes
    read the **last** value of a repeated form field or query parameter where the
    TypeScript read the first (the phone routes were fixed on 18 Nov). The pages never

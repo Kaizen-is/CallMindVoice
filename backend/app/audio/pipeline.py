@@ -10,7 +10,9 @@ full band when the input has it.
 
 The Playground's "voice isolation" switch (per call, off by default) uses `isolate_turn`: the phrase
 the page streamed while it was spoken (app/audio/live_isolation.py), else the uploaded WAV, through
-Nearfield from the call's learned state. The flags below are separate and stay off.
+Nearfield from the call's learned state, then the acceptance decision (app/audio/acceptance.py:
+the background rule and the speaker check), which may turn the phrase away as not the caller's.
+The flags below are separate and stay off.
 
 Live flags (all off by default):
   VOICE_ISOLATION_BROWSER=1   isolate browser turns (Playground, demos) before STT
@@ -21,14 +23,15 @@ Live flags (all off by default):
   SERVER_VAD                  off (default) | energy | silero: also trim live turns to speech
 """
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass
 
 import numpy as np
 
+from app.audio import acceptance, callstate, live_isolation, speaker
 from app.audio import isolation as iso
-from app.audio import live_isolation
 from app.audio.dsp import highpass, keep_segments, level_db, normalize_gain, resample, to_wav
 from app.audio.types import AudioProcessingResult, StageResult, VadResult
 from app.audio.vad import VADS, VadSettings
@@ -315,43 +318,209 @@ async def prepare_live(wav: bytes, route: str) -> bytes:
         return wav
 
 
+# ── the Playground's voice filter: isolation, then acceptance ───────
+#
+# From Sardorbek's develop branch (27-30 Nov 2026): app/audio/acceptance.py decides whether a phrase
+# is the caller's, from what isolation did (`is_background`) and the speaker check
+# (app/audio/speaker.py). `decide_phrase` and `settle` are his; tap-to-speak cues never arrive here
+# (this Playground has no tap-to-speak), so every phrase is decided "hands free".
+
+# One line per phrase in the API's journal (kept or dropped, and why). The app sets up no logging,
+# so its other info lines stay hidden; these are what a test of the switch is read by.
+voice_log = logging.getLogger("callmind.voice")
+if not voice_log.handlers:
+    _voice_handler = logging.StreamHandler()
+    _voice_handler.setFormatter(logging.Formatter("%(message)s"))
+    voice_log.addHandler(_voice_handler)
+    voice_log.setLevel(logging.INFO)
+    voice_log.propagate = False
+
+
+def _silence() -> bytes:
+    return to_wav(np.zeros(0, dtype=np.float32), STT_RATE)
+
+
+def _iso_gate(stage: StageResult | None) -> dict:
+    if stage is None:
+        return {"status": "off"}
+    return {
+        "status": stage.status,
+        "belowCallerDb": None if stage.below_caller_db is None else round(stage.below_caller_db, 1),
+        "suppressed": iso.is_background(stage),
+        "levelInDb": None if stage.level_in_db is None else round(stage.level_in_db, 1),
+        "levelOutDb": None if stage.level_out_db is None else round(stage.level_out_db, 1),
+    }
+
+
+def _speaker_gate(decision: speaker.SpeakerDecision) -> dict:
+    return {
+        "status": decision.status,
+        "verdict": decision.verdict,
+        "reference": decision.reference,
+        "score": None if decision.score is None else round(decision.score, 3),
+        "threshold": decision.threshold,
+        "keptMs": round(decision.kept_ms),
+        "mutedMs": round(decision.muted_ms),
+    }
+
+
+def decide_phrase(
+    call_id: str | None,
+    raw: bytes,
+    audio: bytes,
+    stage: StageResult | None,
+    no_speech: bool,
+    check_speaker: bool,
+) -> tuple[bytes, acceptance.Acceptance, speaker.SpeakerDecision | None]:
+    """
+    The acceptance decision for one phrase (app/audio/acceptance.py): `raw` as recorded, `audio` after
+    isolation (`stage`; None: isolation off). Returns what STT gets if the phrase is kept, the decision
+    and the speaker check's. Blocking (the speaker model): live turns run it in a worker thread. The
+    per-call changes it makes are held by the caller (`settle`).
+    """
+    decision: speaker.SpeakerDecision | None = None
+    gates: dict = {"isolation": _iso_gate(stage)}
+    cue = acceptance.current_cue()
+    if cue != acceptance.Cue():
+        gates["cue"] = cue.as_json()
+    if no_speech:
+        return audio, acceptance.reject("no_speech", **gates), None
+    if check_speaker and call_id and cue.enroll:
+        # The caller tapped to speak so their voice can be learned: from this phrase only if clean.
+        decision = speaker.enroll_deliberate(call_id, raw, audio if stage is not None else None)
+        gates["speaker"] = _speaker_gate(decision)
+        if decision.status == "enrolled":
+            return audio, acceptance.accept("enrolled_deliberate", **gates), decision
+        # Still their words (they asked to speak), so answered; nothing learned from them.
+        result = acceptance.uncertain("enrollment_failed", **gates)
+        result.teach = False
+        return audio, result, decision
+    reference = speaker.reference(call_id) if check_speaker and call_id else "none"
+    if check_speaker and call_id and cue.first_turn == "tap" and reference == "none" and not cue.deliberate:
+        # Tap-to-speak mode and nobody enrolled yet: a phrase the caller did not start is not taken.
+        return audio, acceptance.uncertain("awaiting_first_user", "drop", **gates), None
+    if check_speaker and call_id and cue.deliberate and reference != "none":
+        # The caller tapped to speak (recovery after a rejection): kept whatever the voice check says;
+        # reported, never learned from.
+        heard = speaker.verify(call_id, audio if stage is not None else raw)
+        gates["voice"] = heard.as_json()
+        result = acceptance.accept("deliberate_turn", **gates)
+        result.teach = False
+        return audio, result, None
+    if stage is not None and iso.is_background(stage):
+        # Isolation left it far below the caller's level: the room, or the caller speaking quietly
+        # (Nearfield keeps the NEAREST voice, and a quiet one can lose to the room). The voice decides.
+        if not (check_speaker and call_id and speaker.reference(call_id) != "none"):
+            return audio, acceptance.reject("isolation_suppressed", **gates), None
+        # Asked of the audio as recorded and of what isolation left (quiet but cleaner): the room can
+        # hide a quiet caller in either. Isolation is against the phrase, so the voice must clearly be
+        # the caller's: the full threshold, not the interruption check's margin.
+        as_heard = speaker.verify(call_id, raw)
+        isolated = speaker.verify(call_id, audio)
+        gates["voice"] = as_heard.as_json()
+        gates["voiceIsolated"] = isolated.as_json()
+        scored = [(v, src) for v, src in ((as_heard, raw), (isolated, audio)) if v.score is not None]
+        best = max(scored, key=lambda pair: pair[0].score, default=None)
+        if best is not None and best[0].verdict == "caller" and best[0].score >= speaker.threshold():
+            audio, decision = speaker.check(call_id, best[1])
+            gates["speaker"] = _speaker_gate(decision)
+            return audio, acceptance.from_speaker(decision, gates, quiet=True), decision
+        if best is not None and best[0].verdict == "other":
+            return audio, acceptance.reject("not_the_caller", **gates), None
+        return audio, acceptance.uncertain("suppressed_unverified", "drop", **gates), None
+    if check_speaker and call_id:
+        audio, decision = speaker.check(call_id, audio)
+        gates["speaker"] = _speaker_gate(decision)
+        return audio, acceptance.from_speaker(decision, gates), decision
+    return audio, acceptance.accept("no_speaker_check", **gates), None
+
+
+def settle(
+    call_id: str | None,
+    learned: list[callstate.Change],
+    result: acceptance.Acceptance,
+    decision: speaker.SpeakerDecision | None,
+) -> None:
+    """
+    Pass on what the phrase taught the call only if it may teach (`learns`: a voice turned away never
+    becomes the caller, isolation's near voice or the caller's level); its reports always. Then note it.
+    """
+    callstate.apply_each(learned if result.learns else callstate.keep_reports(learned))
+    if result.learns and decision is not None and decision.swapped and call_id:
+        # The caller turned out to be someone other than the call's first voice: isolation learned the
+        # first voice as the near one, so it starts again from the caller's next phrase.
+        callstate.change(lambda: iso.unprime(call_id))
+    acceptance.note(call_id, result)
+
+
+async def _isolated(wav: bytes, call_id: str, phrase: tuple[int, int] | None) -> tuple[bytes, StageResult]:
+    """
+    The phrase through Nearfield from the call's state: as streamed while spoken (`phrase` = its
+    number and how many samples count), else the uploaded WAV. A phrase isolation could not run on
+    comes back as uploaded (the stage says why).
+    """
+    if phrase is not None:
+        try:
+            got = await live_isolation.take(call_id, phrase[0], phrase[1])
+        except Exception as err:  # noqa: BLE001
+            log.warning("[audio] playground phrase: the streamed audio is unusable: %s", err)
+            got = None
+        if got is not None:
+            out, stage = got
+            iso.note(call_id, stage)
+            return to_wav(out, iso.RATE), stage
+    samples, rate = decode_wav(wav)
+    out, stage = await iso.isolate(samples, rate, iso.isolation_model(), iso.isolation_post(), call_id)
+    if phrase is not None:
+        stage.notes.append("the stream was incomplete: the uploaded phrase isolated")
+    iso.note(call_id, stage)
+    if stage.status != "ran":
+        log.warning("[audio] playground phrase not isolated (%s): original audio used", stage.error or stage.status)
+        return wav, stage
+    return to_wav(out, stage.sample_rate_out), stage
+
+
 async def isolate_turn(wav: bytes, call_id: str, phrase: tuple[int, int] | None = None) -> bytes:
     """
-    A Playground phrase with the page's voice isolation switch on: the phrase streamed while it was
-    spoken (`phrase` = its number and how many samples count), isolated piece by piece as it came;
-    else the uploaded WAV through Nearfield from the call's state. Never fails a turn: when isolation
-    cannot run, the original audio goes on to STT.
+    A Playground phrase with the page's voice isolation switch on: isolated (`_isolated`), then
+    decided (`decide_phrase`: far below the caller's level after isolation, or another voice than the
+    caller's by the speaker check, it is not the caller's). What the phrase teaches the call is held
+    until it is decided (`settle`). Returns what STT hears: the phrase (other voices muted), or
+    silence (nothing heard) when it was turned away. Never fails a turn: an unexpected error passes
+    the original audio on. Without the speaker model the check reports "unavailable" and the
+    background rule decides alone. The model loads on first use (~40 MB), in the worker thread.
     """
     started = time.perf_counter()
     try:
-        if phrase is not None:
-            got = await live_isolation.take(call_id, phrase[0], phrase[1])
-            if got is not None:
-                out, stage = got
-                log.info(
-                    "[audio] playground phrase isolated while spoken: %.1f s, waited %.0f ms (%s)",
-                    len(out) / iso.RATE,
-                    stage.ms,
-                    "; ".join(stage.notes),
-                )
-                return to_wav(out, iso.RATE)
-        samples, rate = decode_wav(wav)
-        out, stage = await iso.isolate(samples, rate, iso.isolation_model(), iso.isolation_post(), call_id)
-        if stage.status != "ran":
-            log.warning("[audio] playground phrase not isolated (%s): original audio used", stage.error or stage.status)
-            return wav
-        log.info(
-            "[audio] playground phrase isolated after it ended: %.1f s in %.0f ms%s (%s)",
-            len(samples) / rate if rate else 0.0,
-            stage.ms,
-            " (the stream was incomplete)" if phrase is not None else "",
-            "; ".join(stage.notes),
-        )
-        return to_wav(out, stage.sample_rate_out)
+        with callstate.held() as learned:
+            audio, stage = await _isolated(wav, call_id, phrase)
+            audio, result, decision = await asyncio.to_thread(decide_phrase, call_id, wav, audio, stage, False, True)
     except Exception as err:  # noqa: BLE001
         log.warning(
-            "[audio] playground isolation failed after %.0f ms, original audio used: %s",
+            "[audio] playground voice filter failed after %.0f ms, original audio used: %s",
             (time.perf_counter() - started) * 1000,
             err,
         )
         return wav
+    result.ms = (time.perf_counter() - started) * 1000
+    settle(call_id, learned, result, decision)
+    voice_log.info(
+        "[voice] call %s phrase%s: %s %s (%s) %.0f ms; isolation %s%s%s; speaker %s",
+        call_id[-6:],
+        "" if phrase is None else f" {phrase[0]}",
+        "kept" if result.keeps else "DROPPED",
+        result.decision,
+        result.reason,
+        result.ms,
+        stage.status,
+        " streamed" if any(n.startswith("streamed while spoken") for n in stage.notes) else "",
+        "" if stage.below_caller_db is None else f", {stage.below_caller_db:.1f} dB below the caller",
+        "-"
+        if decision is None
+        else decision.status
+        if decision.status in ("unavailable", "no_speech")
+        else f"{decision.verdict} {decision.reference}"
+        + ("" if decision.score is None else f" score {decision.score:.2f}")
+        + (f" muted {decision.muted_ms / 1000:.1f} s" if decision.muted_ms else ""),
+    )
+    return audio if result.keeps else _silence()

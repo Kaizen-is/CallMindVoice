@@ -13,6 +13,8 @@ Each call/turn answers with newline-delimited JSON (see `event_stream`):
 Voice isolation (the page's switch, form field `isolation=1`): the phrase goes through Nearfield
 before STT (app/audio/pipeline.py `isolate_turn`). While the caller speaks the page streams it to
 /listen; the turn then names it (`phraseSeq`, `phraseSamples`) and only its last ~50 ms are left.
+Then the acceptance decision: a phrase far below the caller's level after isolation, or in another
+voice than the caller's (the speaker check, learned from the call's own phrases), is nothing heard.
 """
 
 import json
@@ -23,8 +25,8 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.datastructures import UploadFile
 
+from app.audio import acceptance, live_isolation, speaker
 from app.audio import isolation as iso
-from app.audio import live_isolation
 from app.auth import LoggedIn
 from app.engine.conversation import run_turn
 from app.jscompat import js_round, js_trim, utf16_slice
@@ -309,7 +311,9 @@ async def end(request: Request, session: LoggedIn) -> Response:
         pass
     if call_id:
         close_playground_call(session.tenant["id"], call_id)
-        # What isolation learned about the caller lives for this call only.
+        # What isolation and the speaker check learned about the caller lives for this call only.
         iso.forget(call_id)
         live_isolation.forget(call_id)
+        speaker.forget(call_id)
+        acceptance.forget(call_id)
     return Response(status_code=204)
