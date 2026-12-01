@@ -164,6 +164,27 @@ def test_a_rejected_phrase_teaches_nothing() -> None:
     assert acceptance.last("c").reason == "not_the_caller"
 
 
+def test_short_kept_first_phrases_together_make_the_candidate() -> None:
+    _, one = decide("c", phrase(200, 900))
+    assert one.reason == "too_little_speech_to_enroll" and one.keeps and speaker.reference("c") == "none"
+    _, two = decide("c", phrase(200, 800))
+    assert two.reason == "first_voice_candidate" and two.keeps and speaker.reference("c") == "candidate"
+
+
+def test_a_short_first_phrase_turned_away_is_not_collected() -> None:
+    _, dropped = decide("c", phrase(700, 900), below_db=30)  # the room, and no voiceprint to ask
+    assert dropped.reason == "isolation_suppressed" and not dropped.keeps
+    _, result = decide("c", phrase(200, 800))
+    assert result.reason == "too_little_speech_to_enroll" and speaker.reference("c") == "none"
+
+
+def test_a_prefetched_short_phrase_is_not_collected() -> None:
+    with callstate.held():  # a prefetch whose turn never uses it
+        speaker.check("c", phrase(200, 900))
+    _, result = decide("c", phrase(200, 800))
+    assert result.reason == "too_little_speech_to_enroll" and speaker.reference("c") == "none"
+
+
 def test_a_colleague_first_then_the_caller_twice_makes_the_caller_the_voiceprint() -> None:
     iso._calls["c"] = (object(), 0.0)  # noqa: SLF001 - isolation primed (by the colleague)
     iso._caller_db[("c", "stream")] = -20.0  # noqa: SLF001

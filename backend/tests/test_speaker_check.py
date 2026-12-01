@@ -134,6 +134,24 @@ def test_the_caller_stays_heard_turn_after_turn() -> None:
         assert out == source
 
 
+def test_short_first_replies_enrol_one_voice_and_rarely_two() -> None:
+    # Two replies of about a second each, from one person (all 10 speakers) and from two people (10
+    # pairs). Short clips give noisy voiceprints, so the agreement rules turn some genuine pairs away
+    # (the call then learns from a later phrase, as before); they must not enrol mixed pairs.
+    real_model()
+    names = [f"{i:02d}" for i in range(1, 11)]
+
+    def enrols(call: str, first: str, second: str) -> bool:
+        _, one = speaker.check(call, wav(pause(300), voice(first)[:RATE], pause(300)))
+        assert one.status == "learning", one.as_json()
+        speaker.check(call, wav(pause(300), voice(second)[int(RATE * 1.5) : int(RATE * 2.5)], pause(300)))
+        return speaker.reference(call) == "candidate"
+
+    one_voice = sum(enrols(f"one-{n}", n, n) for n in names)
+    two_voices = sum(enrols(f"two-{n}", n, names[(i + 1) % len(names)]) for i, n in enumerate(names))
+    assert one_voice >= 6 and two_voices <= 1, (one_voice, two_voices)
+
+
 def test_calls_do_not_share_voiceprints() -> None:
     real_model()
     for call, name in (("a", "02"), ("b", "07")):
@@ -176,6 +194,42 @@ def test_too_little_speech_keeps_learning() -> None:
     assert decision.status == "learning"
     _, decision = speaker.check("c", wav(pause(200), tone(200, 1800), pause(200)))
     assert decision.status == "enrolled"
+
+
+def test_short_first_phrases_add_up_to_a_candidate() -> None:
+    # "Ha", "Assalomu alaykum": none alone has MIN_ENROLL_MS of speech; together they enrol.
+    speaker.set_embedder(fake_embed)
+    _, one = speaker.check("c", wav(pause(200), tone(200, 900), pause(200)))
+    assert one.status == "learning" and one.note == "too_little_speech" and speaker.reference("c") == "none"
+    out_source = wav(pause(200), tone(200, 800), pause(200))
+    out, two = speaker.check("c", out_source)
+    assert two.status == "enrolled" and two.verdict == "candidate" and speaker.reference("c") == "candidate"
+    assert two.muted_ms == 0 and out == out_source
+    assert "c" not in speaker._pools  # noqa: SLF001 - the collection went into the voiceprint
+
+
+def test_short_first_phrases_in_two_voices_enrol_nothing_and_start_again() -> None:
+    speaker.set_embedder(fake_embed)
+    speaker.check("c", wav(pause(200), tone(200, 900), pause(200)))
+    _, mixed = speaker.check("c", wav(pause(200), tone(700, 900), pause(200)))
+    assert mixed.status == "learning" and mixed.note == "overlapped" and speaker.reference("c") == "none"
+    _, again = speaker.check("c", wav(pause(200), tone(200, 850), pause(200)))
+    assert again.status == "learning" and again.note == "too_little_speech"  # collected afresh
+    _, then = speaker.check("c", wav(pause(200), tone(200, 800), pause(200)))
+    assert then.status == "enrolled" and speaker.reference("c") == "candidate"
+
+
+def test_the_collection_is_capped_and_forgotten_with_the_call() -> None:
+    speaker.set_embedder(fake_embed)
+    for _ in range(5):
+        speaker._pool_add("c", np.zeros(RATE, np.float32))  # noqa: SLF001 - 1 s each
+    assert sum(len(p) for p in speaker._pools["c"][0]) <= speaker.POOL_MAX_MS * RATE / 1000  # noqa: SLF001
+    speaker.forget("c")
+    assert "c" not in speaker._pools  # noqa: SLF001
+    speaker.check("d", wav(pause(200), tone(200, 900), pause(200)))
+    speaker.forget("d")  # hang-up
+    _, after = speaker.check("d", wav(pause(200), tone(200, 800), pause(200)))
+    assert after.status == "learning" and speaker.reference("d") == "none"
 
 
 def test_short_pieces_follow_their_neighbour() -> None:
