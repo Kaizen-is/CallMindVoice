@@ -9,23 +9,32 @@ import {
   type Recording,
   type RecordingResult,
 } from '@/lib/audio';
+import {
+  EARLY_MS,
+  MAX_UTTERANCE_MS as MAX_TURN_MS,
+  SILENCE_MS,
+  TurnEndpointer,
+  type EndpointMode,
+} from '@/lib/voice/endpointer';
+import { NeuralVad } from '@/lib/voice/neural-vad';
 import { PhraseStream, type PostPiece } from '@/lib/voice/phrase-stream';
 
 /**
  * This much quiet ends the caller's turn. It was 800 ms, which cut callers off when they paused
  * mid-sentence on a phone ("…valyutasini ber…", 25 Nov 2026); the speculative STT below still starts
- * at EARLY_SILENCE_MS, so the longer wait costs about 0.3 s per turn.
+ * at EARLY_SILENCE_MS, so the longer wait costs about 0.3 s per turn. With voice isolation on, the
+ * silence is the caller's own as the server hears it (src/lib/voice/endpointer.ts).
  */
-export const SILENCE_TIMEOUT_MS = 1100;
+export const SILENCE_TIMEOUT_MS = SILENCE_MS;
 /**
  * A pause this long is usually the end of the phrase, so the utterance is
  * handed to `onSpeculate` while the rest of SILENCE_TIMEOUT_MS runs out: the
  * STT works during the wait instead of after it. Speech that resumes in time
  * is recorded on and joined, so nothing is cut off.
  */
-export const EARLY_SILENCE_MS = 350;
+export const EARLY_SILENCE_MS = EARLY_MS;
 export const MIN_SPEECH_MS = 250;
-export const MAX_UTTERANCE_MS = 30_000;
+export const MAX_UTTERANCE_MS = MAX_TURN_MS;
 export const BARGE_IN_SPEECH_MS = 320;
 
 const CALIBRATION_MS = 300;
@@ -91,6 +100,8 @@ interface UseVoiceSessionOptions {
    * Stream each phrase to the server while it is spoken (`postPhrasePiece` sends one piece), so voice
    * isolation runs as the caller talks; the recording then carries `phrase` for the turn. Read on
    * every phrase, so it can be switched during a call. Without `postPhrasePiece` nothing is attached.
+   * The server's answers then end the turn when the caller (not the room) goes quiet; the browser's
+   * Silero stands by in case they stop coming (src/lib/voice/endpointer.ts).
    */
   streamPhrases?: boolean;
   postPhrasePiece?: PostPiece;
@@ -170,6 +181,23 @@ export function useVoiceSession({
   const bargeInAllowedRef = useRef(true);
   const tailGuardUntilRef = useRef(0);
   const lastAiThresholdRef = useRef(0);
+  /** Decides when the caller's turn is over (mic loudness, the server's caller activity, or fallback). */
+  const endpointerRef = useRef(new TurnEndpointer());
+  /** The browser's Silero, on standby for the fallback (started by the first caller-aware turn). */
+  const neuralRef = useRef<NeuralVad | null>(null);
+  const neuralStartedRef = useRef(false);
+  /** The last turn handed over: the same turn is never finalized twice. */
+  const finalizedTurnRef = useRef(-1);
+  /** After a room-only turn was dropped: stream the next phrase from here (page time; 0 none). */
+  const preRollFromRef = useRef(0);
+  const [endpointMode, setEndpointMode] = useState<EndpointMode>('mic');
+  const endpointModeRef = useRef<EndpointMode>('mic');
+  const showMode = useCallback((mode: EndpointMode) => {
+    if (endpointModeRef.current === mode) return;
+    endpointModeRef.current = mode;
+    setEndpointMode(mode);
+    voiceLog('endpoint_mode', { mode });
+  }, []);
 
   useEffect(() => {
     onUtteranceRef.current = onUtterance;
@@ -234,14 +262,18 @@ export function useVoiceSession({
   );
 
   const finalizeUtterance = useCallback(
-    (reason: 'silence' | 'maximum') => {
+    (reason: 'silence' | 'maximum' | 'fallback_timeout', useOffered = true) => {
       if (isFinalizingRef.current || stateRef.current !== 'user_speaking') return;
+      // Idempotent: one hand-over per turn, whatever calls in twice.
+      if (finalizedTurnRef.current === turnIdRef.current) return;
+      finalizedTurnRef.current = turnIdRef.current;
       const recording = recordingRef.current;
       const speculation = speculationRef.current;
       // The pause held: the utterance offered at its start is the final one,
-      // and the recorder kept running since holds only silence.
+      // and the recorder kept running since holds only silence. (With the server deciding,
+      // the whole recording goes: the server keeps the offered words if nothing was said after.)
       const pending: Promise<RecordingResult> | null =
-        reason === 'silence' && speculation
+        reason === 'silence' && useOffered && speculation
           ? speculation
           : recording
             ? Promise.all([...partsRef.current, recording.stopRaw()]).then(joinRecordings)
@@ -258,7 +290,7 @@ export function useVoiceSession({
       const final = pending === speculation || !endMark ? pending : pending.then((r) => ({ ...r, phrase: endMark }));
       finalizedRef.current = final;
       const timing: UtteranceTiming = {
-        speechEndedAt: lastVoiceAtRef.current || performance.now(),
+        speechEndedAt: endpointerRef.current.speechEndedAt() ?? (lastVoiceAtRef.current || performance.now()),
         finalizedAt: performance.now(),
       };
 
@@ -271,7 +303,11 @@ export function useVoiceSession({
       speechStartedAtRef.current = 0;
       lastVoiceAtRef.current = 0;
       transition('processing');
-      voiceLog('speech_ended', { reason, early: pending === speculation });
+      voiceLog('speech_ended', {
+        reason,
+        early: pending === speculation,
+        ...endpointerRef.current.snapshot(performance.now()),
+      });
       voiceLog('processing');
 
       const generation = generationRef.current;
@@ -317,6 +353,7 @@ export function useVoiceSession({
         /* the pause will finalize on the speculation alone */
       });
     partsRef.current = [...partsRef.current, recording.stopRaw()];
+    endpointerRef.current.noteOffered();
     const mark = phraseRef.current?.mark() ?? null;
     const speculation = Promise.all(partsRef.current)
       .then(joinRecordings)
@@ -342,7 +379,13 @@ export function useVoiceSession({
       candidateLastVoiceAtRef.current = now;
       turnIdRef.current += 1;
       const candidateTurn = turnIdRef.current;
-      if (streamPhrasesRef.current) phraseRef.current?.begin(now);
+      const phrase = streamPhrasesRef.current ? phraseRef.current : null;
+      const from = preRollFromRef.current && now - preRollFromRef.current < 1000 ? preRollFromRef.current : undefined;
+      preRollFromRef.current = 0;
+      if (phrase) {
+        const seq = phrase.begin(now, candidateTurn, from);
+        endpointerRef.current.phrase(candidateTurn, seq, phrase.startAt);
+      }
       void startRecording(streamRef.current)
         .then((recording) => {
           if (
@@ -361,6 +404,39 @@ export function useVoiceSession({
         );
     },
     [failAndResume],
+  );
+
+  /** The caller's turn is confirmed: end-of-turn from now on (caller-aware when the phrase is streamed). */
+  const startEndpointing = useCallback(
+    (now: number) => {
+      const phrase = streamPhrasesRef.current ? phraseRef.current : null;
+      const seq = phrase?.current ?? null;
+      endpointerRef.current.start(now, {
+        callerAware: seq !== null,
+        turnId: turnIdRef.current,
+        seq: seq ?? -1,
+        phraseStartAt: phrase?.startAt ?? null,
+      });
+      showMode(endpointerRef.current.mode);
+      // The browser's Silero, for the fallback only (the server's answers stopping): started by the
+      // first caller-aware turn, so with the switch off nothing more loads or runs.
+      const context = contextRef.current;
+      const source = sourceRef.current;
+      if (seq !== null && !neuralStartedRef.current && context && source) {
+        neuralStartedRef.current = true;
+        const generation = generationRef.current;
+        void NeuralVad.attach(context, source).then((vad) => {
+          if (!vad) return;
+          if (!activeRef.current || generation !== generationRef.current) {
+            vad.detach();
+            return;
+          }
+          neuralRef.current = vad;
+          voiceLog('neural_vad_ready');
+        });
+      }
+    },
+    [showMode],
   );
 
   const analyse = useCallback(() => {
@@ -420,8 +496,9 @@ export function useVoiceSession({
           ) {
             speechStartedAtRef.current = candidateSinceRef.current;
             lastVoiceAtRef.current = now;
+            startEndpointing(now);
             transition('user_speaking');
-            voiceLog('speech_started', { turnId: turnIdRef.current });
+            voiceLog('speech_started', { turnId: turnIdRef.current, endpoint: endpointerRef.current.mode });
           }
         } else if (candidateSinceRef.current && now - candidateLastVoiceAtRef.current > 120) {
           clearCandidate();
@@ -460,6 +537,7 @@ export function useVoiceSession({
           if (candidateSinceRef.current && voicedMsRef.current >= BARGE_IN_SPEECH_MS && recordingRef.current) {
             speechStartedAtRef.current = candidateSinceRef.current;
             lastVoiceAtRef.current = now;
+            startEndpointing(now);
             transition('user_speaking');
             voiceLog('barge_in', {
               turnId: turnIdRef.current,
@@ -480,23 +558,32 @@ export function useVoiceSession({
       }
     } else if (stateRef.current === 'user_speaking') {
       const threshold = Math.max(MIN_VOICE_RMS, noiseFloorRef.current * NOISE_MULTIPLIER);
-      if (rms >= threshold * RELEASE_RATIO) {
-        lastVoiceAtRef.current = now;
+      const loud = rms >= threshold * RELEASE_RATIO;
+      if (loud) lastVoiceAtRef.current = now;
+      const neural = neuralRef.current?.live ? neuralRef.current.speech.isSpeech : null;
+      const endpointer = endpointerRef.current;
+      const action = endpointer.frame(now, { loud, neural });
+      showMode(endpointer.mode);
+      if (action.kind === 'resumed') {
         if (speculationRef.current) {
           // They went on: the offered utterance is stale; the fresh recorder
           // carries on and the pieces are joined at the real end.
           speculationRef.current = null;
-          voiceLog('speech_resumed', { turnId: turnIdRef.current });
+          voiceLog('speech_resumed', { turnId: turnIdRef.current, endpoint: endpointer.mode });
         }
+      } else if (action.kind === 'finalize') finalizeUtterance(action.reason, action.useOffered);
+      else if (action.kind === 'drop') {
+        // Only the room so far (the server heard no caller): nothing is sent, nothing is learned.
+        voiceLog('room_only_dropped', { turnId: turnIdRef.current, ...endpointer.snapshot(now) });
+        clearCandidate();
+        preRollFromRef.current = action.from;
+        transition('listening');
       }
-      const quiet = now - lastVoiceAtRef.current;
-      if (quiet >= SILENCE_TIMEOUT_MS) finalizeUtterance('silence');
-      else if (now - speechStartedAtRef.current >= MAX_UTTERANCE_MS) finalizeUtterance('maximum');
-      else if (quiet >= EARLY_SILENCE_MS && onSpeculateRef.current && !speculationRef.current) speculate();
+      else if (action.kind === 'speculate' && onSpeculateRef.current && !speculationRef.current) speculate();
     }
 
     rafRef.current = requestAnimationFrame(analyse);
-  }, [beginCandidate, clearCandidate, finalizeUtterance, speculate, transition]);
+  }, [beginCandidate, clearCandidate, finalizeUtterance, showMode, speculate, startEndpointing, transition]);
 
   const cleanup = useCallback(
     (updateReactState: boolean) => {
@@ -511,6 +598,9 @@ export function useVoiceSession({
       clearCandidate();
       phraseRef.current?.detach();
       phraseRef.current = null;
+      neuralRef.current?.detach();
+      neuralRef.current = null;
+      neuralStartedRef.current = false;
       sourceRef.current?.disconnect();
       sourceRef.current = null;
       analyserRef.current = null;
@@ -595,14 +685,19 @@ export function useVoiceSession({
       voiceLog('listening');
       rafRef.current = requestAnimationFrame(analyse);
       if (postPhrasePieceRef.current) {
-        const post: PostPiece = (seq, offset, pcm) =>
-          postPhrasePieceRef.current?.(seq, offset, pcm) ?? Promise.resolve(false);
+        const post: PostPiece = (piece) => postPhrasePieceRef.current?.(piece) ?? Promise.resolve(null);
         void PhraseStream.attach(context, source, post).then((phrase) => {
           if (!phrase) return;
           if (!activeRef.current || generation !== generationRef.current) {
             phrase.detach();
             return;
           }
+          // The server's account of the caller, piece by piece (stale ones are dropped by turn,
+          // phrase and piece number).
+          phrase.onActivity = (activity) => {
+            endpointerRef.current.activity(activity);
+          };
+          phrase.onBroken = () => endpointerRef.current.streamBroken();
           phraseRef.current = phrase;
           voiceLog('phrase_stream_ready');
         });
@@ -670,6 +765,8 @@ export function useVoiceSession({
 
   return {
     voiceState,
+    /** How the current (or last) turn's end is decided: `mic`, `caller` (isolated voice) or `fallback`. */
+    endpointMode,
     level,
     error,
     isSessionActive,

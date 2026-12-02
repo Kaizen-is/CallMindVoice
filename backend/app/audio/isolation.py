@@ -203,6 +203,12 @@ def _remember(call_id: str, snap: nearfield.Snapshot, voice_db: float, source: s
             _drop_levels(cid)
 
 
+def caller_level_db(call_id: str, source: str = "clip") -> float | None:
+    """The caller's voice level learned in this call (None until a phrase has set it). Read only."""
+    with _calls_lock:
+        return _caller_db.get((call_id, source))
+
+
 def _set_level(call_id: str, source: str, voice_db: float) -> None:
     with _calls_lock:
         if call_id in _calls:

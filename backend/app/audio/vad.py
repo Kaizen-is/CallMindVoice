@@ -138,6 +138,11 @@ def _load_session():  # noqa: ANN202
             return None
 
 
+def silero_session():  # noqa: ANN201
+    """The shared Silero session for streams of one's own (`SileroStream`), or None without the model."""
+    return _load_session()
+
+
 def set_silero_session(session, path: str = "test") -> None:  # noqa: ANN001
     """Tests: install a stand-in session (or None to forget the loaded one)."""
     global _session, _session_path

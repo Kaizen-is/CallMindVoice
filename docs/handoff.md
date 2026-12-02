@@ -323,6 +323,13 @@ database; `CALLMIND_DOTENV=0`). With the API running locally, the site's
    change `use-voice-session.ts`). Weak spot, measured with his replay: room talk BEFORE the
    caller's first phrase can become "the caller". Needs `onnxruntime` (the `vad` extra) and
    `sherpa-onnx` (the `zipformer` extra); one journal line per phrase (`[voice] ...`).
+   End of turn with the switch on (2 Dec, branch `caller-endpointing`): each `/listen` piece
+   answers with the caller's activity (Silero on Nearfield's output, audio-time stamps), and
+   the page ends the turn on the caller's own 1.1 s of silence (`src/lib/voice/endpointer.ts`),
+   not the room's loudness; a room-only turn is dropped unsent after 2 s; stale answers fall
+   back to the browser's Silero (from `develop`, needs `npm ci` for `onnxruntime-web`) with a
+   6 s bound. Replay: `backend/tools/endpoint_replay.py` (Uzbek; `--ru` for MInDS-14 Russian).
+   Weak spot: a caller 8 dB quieter than a nearby colleague is partly hidden by Nearfield.
 5. Small parity gap, harmless today: the Playground, speech, live, demo and voices routes
    read the **last** value of a repeated form field or query parameter where the
    TypeScript read the first (the phone routes were fixed on 18 Nov). The pages never

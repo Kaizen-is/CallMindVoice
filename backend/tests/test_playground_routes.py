@@ -46,10 +46,10 @@ def _seed_agent(sql, agent_id: str = "agt_test000000000001", greeting: str = "As
 
 @pytest.fixture(autouse=True)
 def _fresh_voice_state() -> Iterator[None]:
-    for state in (pv._busy, pv._fillers, pv._heard, pv._warmed):
+    for state in (pv._busy, pv._fillers, pv._heard, pv._warmed, pv._answered):
         state.clear()
     yield
-    for state in (pv._busy, pv._fillers, pv._heard, pv._warmed):
+    for state in (pv._busy, pv._fillers, pv._heard, pv._warmed, pv._answered):
         state.clear()
 
 

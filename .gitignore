@@ -21,3 +21,6 @@ backend/.venv/
 
 # Golden generators: compiled TypeScript
 backend/tools/golden/out/
+
+# Copied by scripts/copy-voice-assets.mjs (onnxruntime-web + Silero model for the browser VAD)
+public/voice/vendor/

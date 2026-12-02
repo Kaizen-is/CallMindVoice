@@ -7,8 +7,9 @@ Each call/turn answers with newline-delimited JSON (see `event_stream`):
 
   call  → call, reply, audio…|voice:false, done      (or call, done: no greeting)
   turn  → heard, filler?, reply, audio…, more…, final, detail, done
-          (error {code: stt} when the recogniser fails; error {code: server} on a crash)
-  listen → 204 (one piece of the phrase being spoken, isolated as it arrives) or 409 {error}
+          (error {code: stt} when the recogniser fails; error {code: server} on a crash;
+          409 duplicate_turn for a `turnId` already answered)
+  listen → 200 {caller activity} (one piece of the phrase being spoken, isolated as it arrives) or 409 {error}
 
 Voice isolation (the page's switch, form field `isolation=1`): the phrase goes through Nearfield
 before STT (app/audio/pipeline.py `isolate_turn`). While the caller speaks the page streams it to
@@ -46,6 +47,7 @@ from app.playground_voice import (
     Signal,
     SpeakAsWritten,
     SpeakOptions,
+    answer_turn,
     claim_call,
     event_stream,
     filler_for,
@@ -55,6 +57,7 @@ from app.playground_voice import (
     release_call,
     speak,
     speaking_agent,
+    stale_turn,
     stt_pick,
     voice_pick,
     warm_fillers,
@@ -88,6 +91,15 @@ def _isolation(form, call_id: str) -> Isolation | None:  # noqa: ANN001
     if _string(form.get("isolation")) != "1" or not iso.nearfield_ready():
         return None
     return Isolation(call_id, _phrase(form))
+
+
+def _turn_id(form) -> int | None:  # noqa: ANN001
+    """The page's number for this turn (form field `turnId`), when it sends one."""
+    try:
+        turn = int(_string(form.get("turnId")))
+    except ValueError:
+        return None
+    return turn if turn >= 0 else None
 
 
 def _string(value: object) -> str:
@@ -166,6 +178,7 @@ async def turn(request: Request, session: LoggedIn) -> Response:
     lang = call_lang(form.get("lang"), saved)
     fast = _string(form.get("legacy")) != "1"
     stt = stt_pick(form.get("sttEngine"))
+    turn_id = _turn_id(form)
     wav = await audio.read() if has_audio else b""  # type: ignore[union-attr]
     # The switch on: the words come from the isolated audio, never from the raw microphone's stream.
     isolation = _isolation(form, call_id) if has_audio else None
@@ -174,12 +187,16 @@ async def turn(request: Request, session: LoggedIn) -> Response:
     if prefetch:
         if not has_audio:
             return _error("bad_audio", 400)
-        prefetch_heard(call_id, wav, lang, stt, recognition_words(tenant_id, saved), isolation)
+        prefetch_heard(call_id, wav, lang, stt, recognition_words(tenant_id, saved), isolation, turn_id)
         return Response(status_code=202)
+    # The same turn twice (or an older one) is never answered again.
+    if stale_turn(call_id, turn_id):
+        return _error("duplicate_turn", 409)
     pick = voice_pick(saved, form.get("ttsEngine"), form.get("voice"))
     agent = speaking_agent(saved, pick)
     if not claim_call(call_id):
         return _error("busy_call", 409)
+    answer_turn(call_id, turn_id)
 
     async def work(send: Send, signal: Signal) -> None:
         # The lock guards the transcript, not the voice: released once the turn is written down,
@@ -196,10 +213,11 @@ async def turn(request: Request, session: LoggedIn) -> Response:
 
         try:
             try:
+                words = recognition_words(tenant_id, saved)
                 heard = (
                     {"text": uzbek_numbers_to_digits(streamed), "engine": "local", "language": lang}
                     if streamed
-                    else await heard_in(call_id, wav, lang, stt, recognition_words(tenant_id, saved), isolation)
+                    else await heard_in(call_id, wav, lang, stt, words, isolation, turn_id)
                 )
             except Exception as err:  # noqa: BLE001
                 # The recogniser failed (down, unreachable, bad key): say so plainly, so the page
@@ -279,11 +297,18 @@ async def listen(request: Request, session: LoggedIn) -> Response:
     The caller is speaking with voice isolation on: one piece of their phrase (16 kHz mono 16-bit
     PCM), isolated as it arrives so the turn does not wait for it (app/audio/live_isolation.py).
     `seq` numbers the phrase in the call, `offset` is the samples sent before this piece (0 starts
-    the phrase). 204 when taken; otherwise 409 with why, and the turn then uses its uploaded WAV.
+    the phrase); `turnId` and `chunk` (the page's turn and this piece's number) come back as sent.
+
+    200 with the caller's activity so far (`live_isolation.CallerActivity`), which the page's end
+    of turn follows: `speech`, `lastSpeechEndMs`, `processedMs` and the piece's `startMs`/`endMs`
+    are audio ms in the phrase; `status` is ok, or vad_unavailable / vad_failed (no activity: the
+    page falls back to its own VAD). Otherwise 409 with why, and the turn uses its uploaded WAV.
     """
     try:
         form = await request.form()
         seq, offset = int(_string(form.get("seq"))), int(_string(form.get("offset")))
+        turn_id = int(_string(form.get("turnId")) or -1)
+        chunk = int(_string(form.get("chunk")) or -1)
     except Exception:  # noqa: BLE001
         return _error("bad_request", 400)
     audio = form.get("audio")
@@ -297,7 +322,10 @@ async def listen(request: Request, session: LoggedIn) -> Response:
             return _error("ended", 410)
     pcm = await audio.read()
     problem = await live_isolation.feed(call_id, tenant_id, seq, offset, pcm16_to_float(pcm[: len(pcm) - len(pcm) % 2]))
-    return Response(status_code=204) if problem is None else _error(problem, 409)
+    ids = {"callId": call_id, "turnId": turn_id, "seq": seq, "chunk": chunk}
+    if problem is not None:
+        return JSONResponse({"error": problem, **ids}, status_code=409)
+    return JSONResponse({**ids, **(live_isolation.report(call_id, seq) or {"status": "unknown_phrase"})})
 
 
 @router.post("/end")

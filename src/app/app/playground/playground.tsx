@@ -16,6 +16,8 @@ import { cn, fmtLatency } from '@/lib/utils';
 import { voiceInputAvailable } from '@/lib/catalog';
 import { micSupported, type RecordingResult } from '@/lib/audio';
 import { useVoiceSession, type UtteranceTiming, type VoiceState } from '@/hooks/use-voice-session';
+import type { CallerActivity } from '@/lib/voice/endpointer';
+import type { PieceOut } from '@/lib/voice/phrase-stream';
 import { useLiveTranscript } from '@/hooks/use-live-transcript';
 import { useWordReveal } from '@/hooks/use-word-reveal';
 import { playTtsStream } from '@/lib/tts-stream';
@@ -343,12 +345,19 @@ export function Playground({
     setCallPhaseState(next);
   };
   const [muted, setMuted] = useState(false);
-  const callUtteranceRef = useRef<(recording: RecordingResult, timing?: UtteranceTiming) => Promise<void>>(
-    async () => {},
+  const callUtteranceRef = useRef<
+    (recording: RecordingResult, turnId: number, timing?: UtteranceTiming) => Promise<void>
+  >(async () => {});
+  const callPrefetchRef = useRef<(recording: RecordingResult, turnId: number) => void>(() => {});
+  /** The last utterance offered ahead (one prefetch per turn and phrase cut, never the same twice). */
+  const lastPrefetchRef = useRef<{ turnId: number; key: string } | null>(null);
+  /**
+   * One piece of the phrase being spoken, to the server that isolates it as it comes. Resolves to its
+   * answer (the caller's activity, for the end of turn), or null when the piece was refused.
+   */
+  const postPhrasePieceRef = useRef<(piece: PieceOut) => Promise<{ activity?: CallerActivity } | null>>(
+    async () => null,
   );
-  const callPrefetchRef = useRef<(recording: RecordingResult) => void>(() => {});
-  /** One piece of the phrase being spoken, to the server that isolates it as it comes (204: taken). */
-  const postPhrasePieceRef = useRef<(seq: number, offset: number, pcm: Blob) => Promise<boolean>>(async () => false);
 
   /** Stop the agent mid-word and forget the turn that was speaking. */
   const silenceAgent = () => {
@@ -364,6 +373,7 @@ export function Playground({
 
   const {
     voiceState,
+    endpointMode,
     level: voiceLevel,
     error: voiceError,
     isSessionActive,
@@ -377,9 +387,9 @@ export function Playground({
   } = useVoiceSession({
     // Voice isolation on: each phrase is streamed to the server while spoken and isolated as it comes.
     streamPhrases: isolating,
-    postPhrasePiece: speech.isolation ? (seq, offset, pcm) => postPhrasePieceRef.current(seq, offset, pcm) : undefined,
-    onUtterance: (recording, _turn, timing) => callUtteranceRef.current(recording, timing),
-    onSpeculate: (recording) => callPrefetchRef.current(recording),
+    postPhrasePiece: speech.isolation ? (piece) => postPhrasePieceRef.current(piece) : undefined,
+    onUtterance: (recording, turnId, timing) => callUtteranceRef.current(recording, turnId, timing),
+    onSpeculate: (recording, turnId) => callPrefetchRef.current(recording, turnId),
     onBargeIn: () => {
       // Words the live stream caught during the agent's turn may be its own echo: this turn is
       // transcribed from the recording instead.
@@ -716,8 +726,10 @@ export function Playground({
   /* ── the voice call (see the note at `outRef`) ─────────────────── */
 
   /** The fields every call request carries: who, which language, which engines and voice. */
-  const callForm = (wav: Blob, streamedText = '', phrase?: { seq: number; samples: number }) => {
+  const callForm = (wav: Blob, streamedText = '', phrase?: { seq: number; samples: number }, turnId?: number) => {
     const form = new FormData();
+    // The voice hook's turn: the server answers each turn once and drops older prefetches.
+    if (turnId !== undefined && turnId >= 0) form.append('turnId', String(turnId));
     if (isolating) {
       // Voice isolation: the server isolates the audio (the phrase streamed while spoken, else this
       // recording) and transcribes what is left.
@@ -893,28 +905,39 @@ export function Playground({
   /** How long to wait for a streaming model's last words once the phrase ends. */
   const liveFinishMs = finishWaitMs(sttEngine);
 
-  postPhrasePieceRef.current = async (seq, offset, pcm) => {
+  postPhrasePieceRef.current = async ({ seq, offset, pcm, chunk, turnId }) => {
     const id = callIdRef.current;
-    if (!id || !isolating) return false;
+    if (!id || !isolating) return null;
     const form = new FormData();
     form.append('callId', id);
     form.append('seq', String(seq));
     form.append('offset', String(offset));
+    form.append('chunk', String(chunk));
+    form.append('turnId', String(turnId));
     form.append('audio', pcm, 'piece.pcm');
     const res = await fetch(callApi('/playground/listen'), { method: 'POST', body: form }).catch(() => null);
-    return res?.status === 204;
+    if (!res || (res.status !== 200 && res.status !== 204)) return null;
+    if (res.status === 204) return {};
+    const activity = (await res.json().catch(() => null)) as CallerActivity | null;
+    return activity ? { activity } : {};
   };
 
   /** The caller paused: send the phrase ahead so it is already being transcribed. */
-  callPrefetchRef.current = ({ wav, durationSec, rms, phrase }) => {
+  callPrefetchRef.current = ({ wav, durationSec, rms, phrase }, turnId) => {
     if (streamingStt()) return; // nothing to prefetch: the transcript is already live
     if (callPhaseRef.current !== 'live' || !callIdRef.current || durationSec < 0.3 || rms < 0.0015 || wav.size <= 44) return;
-    void fetch(callApi('/playground/turn?prefetch=1'), { method: 'POST', body: callForm(wav, '', phrase) }).catch(
-      () => {},
-    );
+    // The same cut of the same turn is never transcribed twice.
+    const key = phrase ? `${phrase.seq}:${phrase.samples}` : `${wav.size}:${durationSec.toFixed(3)}`;
+    const last = lastPrefetchRef.current;
+    if (last && last.turnId === turnId && last.key === key) return;
+    lastPrefetchRef.current = { turnId, key };
+    void fetch(callApi('/playground/turn?prefetch=1'), {
+      method: 'POST',
+      body: callForm(wav, '', phrase, turnId),
+    }).catch(() => {});
   };
 
-  callUtteranceRef.current = async ({ wav, durationSec, rms, phrase }, timing) => {
+  callUtteranceRef.current = async ({ wav, durationSec, rms, phrase }, turnId, timing) => {
     // A cough, a click, or a phrase while the line is still connecting.
     if (callPhaseRef.current !== 'live' || !callIdRef.current || durationSec < 0.3 || rms < 0.0015 || wav.size <= 44) {
       if (callPhaseRef.current === 'live') resumeListening();
@@ -939,12 +962,14 @@ export function Playground({
     const clock: TurnClock | undefined = timing
       ? { speechEndedAt: timing.speechEndedAt, sentAt: performance.now() }
       : undefined;
-    // A 409 means the previous turn is still being written down — a moment's wait.
+    // A 409 means the previous turn is still being written down — a moment's wait. (Or, with
+    // `duplicate_turn`, that this very turn was already answered: nothing to do.)
+    let duplicate = false;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         res = await fetch(callApi('/playground/turn'), {
           method: 'POST',
-          body: callForm(wav, streamedText, phrase),
+          body: callForm(wav, streamedText, phrase, turnId),
           signal: controller.signal,
         });
       } catch {
@@ -952,10 +977,24 @@ export function Playground({
         break;
       }
       if (res.status !== 409) break;
+      const why = (await res
+        .clone()
+        .json()
+        .catch(() => null)) as { error?: string } | null;
+      if (why?.error === 'duplicate_turn') {
+        duplicate = true;
+        break;
+      }
       await new Promise((r) => setTimeout(r, 350));
     }
     if (seq !== callSeqRef.current) {
       setMessages((m) => m.filter((x) => x.id !== userMsgId));
+      return;
+    }
+    if (duplicate) {
+      setMessages((m) => m.filter((x) => x.id !== userMsgId));
+      setThinking(false);
+      resumeListening();
       return;
     }
 
@@ -1463,7 +1502,23 @@ export function Playground({
                       type="button"
                       onClick={toggleIsolation}
                       aria-pressed={isolationOn}
-                      title={t('play.isolationHint', 'Before speech recognition, turns down voices farther from your microphone (Nearfield).')}
+                      data-endpoint={isolating ? endpointMode : 'mic'}
+                      title={
+                        isolating && endpointMode === 'fallback'
+                          ? t(
+                              'play.isolationFallback',
+                              'Server answers are late: the end of your phrase is judged in the browser for now.',
+                            )
+                          : isolating && endpointMode === 'caller'
+                            ? t(
+                                'play.isolationCaller',
+                                'Your phrase ends when your own voice stops, not the room (Nearfield).',
+                              )
+                            : t(
+                                'play.isolationHint',
+                                'Before speech recognition, turns down voices farther from your microphone (Nearfield).',
+                              )
+                      }
                       className={cn(
                         'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors',
                         isolationOn ? 'bg-brand text-white shadow-e1' : 'bg-surface-3 text-ink-2 hover:text-ink',
@@ -1471,7 +1526,11 @@ export function Playground({
                     >
                       <span
                         aria-hidden
-                        className={cn('h-1.5 w-1.5 rounded-full', isolationOn ? 'bg-white' : 'bg-ink-3')}
+                        className={cn(
+                          'h-1.5 w-1.5 rounded-full',
+                          // Amber while the browser stands in for the server (fallback), never when off.
+                          !isolationOn ? 'bg-ink-3' : isolating && endpointMode === 'fallback' ? 'bg-warning' : 'bg-white',
+                        )}
                       />
                       {t('play.isolation', 'Voice isolation')}
                     </button>

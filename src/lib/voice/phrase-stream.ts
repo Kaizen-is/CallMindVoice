@@ -7,7 +7,12 @@
  * when it is final and `cancel` when it was nothing. `mark`/`end` return what the turn names:
  * the phrase's number and how many samples of it were sent. If any piece fails, they return null
  * and the turn simply uses its uploaded WAV, as before.
+ *
+ * Each piece's answer carries the caller's activity (src/lib/voice/endpointer.ts): it is passed to
+ * `onActivity`, and a piece that fails is reported to `onBroken`. `startAt` is the page time
+ * (performance.now()) of the phrase's first sample: audio ms 0 of those answers.
  */
+import type { CallerActivity } from './endpointer';
 
 const BASE = '/voice/';
 const RATE = 16000;
@@ -20,8 +25,18 @@ export interface PhraseMark {
   samples: number;
 }
 
-/** Sends one piece; resolves false when the server did not take it. */
-export type PostPiece = (seq: number, offset: number, pcm: Blob) => Promise<boolean>;
+export interface PieceOut {
+  seq: number;
+  offset: number;
+  pcm: Blob;
+  /** This piece's number in the phrase (0, 1, …). */
+  chunk: number;
+  /** The voice hook's turn the phrase belongs to. */
+  turnId: number;
+}
+
+/** Sends one piece; resolves null when the server did not take it, else its answer (if it gave one). */
+export type PostPiece = (piece: PieceOut) => Promise<{ activity?: CallerActivity } | null>;
 
 const worklets = new WeakMap<BaseAudioContext, Promise<void>>();
 
@@ -52,7 +67,13 @@ export class PhraseStream {
   private readonly post: PostPiece;
   private ring: { pcm: Float32Array; endAt: number }[] = [];
   private seq = -1;
+  private turnId = -1;
+  private chunk = 0;
   private active = false;
+  /** Page time of the phrase's first sample (null until a frame is in). */
+  startAt: number | null = null;
+  onActivity: ((activity: CallerActivity) => void) | null = null;
+  onBroken: ((seq: number) => void) | null = null;
   private pending: Float32Array[] = [];
   private pendingN = 0;
   private sent = 0;
@@ -89,7 +110,15 @@ export class PhraseStream {
   private onFrame(pcm: Float32Array, endAt: number) {
     this.ring.push({ pcm, endAt });
     while (this.ring.length && endAt - this.ring[0].endAt > RING_MS) this.ring.shift();
-    if (this.active) this.add(pcm);
+    if (this.active) {
+      if (this.startAt === null) this.startAt = endAt - (pcm.length / RATE) * 1000;
+      this.add(pcm);
+    }
+  }
+
+  /** The phrase being streamed (its number), or null. */
+  get current(): number | null {
+    return this.active ? this.seq : null;
   }
 
   private add(pcm: Float32Array) {
@@ -103,27 +132,45 @@ export class PhraseStream {
     if (!this.pendingN) return;
     const blob = toPcm16(this.pending, this.pendingN);
     const seq = this.seq;
+    const turnId = this.turnId;
     const offset = this.sent;
+    const chunk = this.chunk++;
     this.sent += this.pendingN;
     this.pending = [];
     this.pendingN = 0;
     this.chain = this.chain.then(async () => {
       if (this.broken || seq !== this.seq) return;
-      const ok = await this.post(seq, offset, blob).catch(() => false);
-      if (!ok && seq === this.seq) this.broken = true;
+      const reply = await this.post({ seq, offset, pcm: blob, chunk, turnId }).catch(() => null);
+      if (seq !== this.seq) return; // an answer for a phrase that is over
+      if (!reply) {
+        this.broken = true;
+        this.onBroken?.(seq);
+      } else if (reply.activity) this.onActivity?.(reply.activity);
     });
   }
 
-  /** A phrase may be starting at `sinceMs` (page clock): stream it, from a little before. */
-  begin(sinceMs: number) {
+  /**
+   * A phrase may be starting at `sinceMs` (page clock) for turn `turnId`: stream it, from a little
+   * before — or from `fromAt` when that is earlier (a room-only turn just dropped: from the end of
+   * what the server checked; the ring holds the last second).
+   */
+  begin(sinceMs: number, turnId = -1, fromAt?: number): number {
     this.cancel();
     this.seq += 1;
+    this.turnId = turnId;
+    this.chunk = 0;
     this.active = true;
     this.sent = 0;
     this.broken = false;
+    this.startAt = null;
     this.chain = Promise.resolve();
-    const from = sinceMs - PREROLL_MS;
-    for (const frame of this.ring) if (frame.endAt >= from) this.add(frame.pcm);
+    const from = fromAt !== undefined ? Math.min(fromAt, sinceMs - PREROLL_MS) : sinceMs - PREROLL_MS;
+    for (const frame of this.ring) {
+      if (frame.endAt < from) continue;
+      if (this.startAt === null) this.startAt = frame.endAt - (frame.pcm.length / RATE) * 1000;
+      this.add(frame.pcm);
+    }
+    return this.seq;
   }
 
   /** The phrase so far (sent ahead at a pause): what a turn names, or null if the stream failed. */

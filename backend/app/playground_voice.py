@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import logging
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field
@@ -21,7 +22,7 @@ import regex as re
 from fastapi.responses import StreamingResponse
 
 from app import background
-from app.audio import callstate
+from app.audio import callstate, live_isolation
 from app.audio.pipeline import isolate_turn, prepare_live
 from app.catalog import VOICES
 from app.engine.conversation import agent_target
@@ -200,6 +201,8 @@ def _b64(pcm: bytes) -> str:
 _busy: set[str] = set()
 _fillers: dict[str, int] = {}
 _heard: dict[str, dict[str, Any]] = {}
+# The newest turn being answered per call (the page's turnId): older ones are stale.
+_answered: OrderedDict[str, int] = OrderedDict()
 _warmed: set[str] = set()
 
 
@@ -487,6 +490,40 @@ def _quiet(task: asyncio.Task) -> None:
         task.exception()  # a failure is retried by the turn itself
 
 
+def _same_words(
+    call_id: str, entry: dict[str, Any] | None, lang: str, engine: str, isolation: Isolation | None, turn: int | None
+) -> tuple[int, int, int] | None:
+    """
+    (seq, from, to) when `entry` is an earlier prefetch of this very streamed phrase, cut shorter:
+    if the caller said nothing in the samples between, its words are this phrase's words too
+    (`live_isolation.spoke_after`). Only with the switch on, where the server hears who speaks.
+    """
+    if not entry or isolation is None or isolation.phrase is None or entry.get("phrase") is None:
+        return None
+    seq, samples = isolation.phrase
+    prev_seq, prev_samples = entry["phrase"]
+    if (entry["lang"], entry["engine"], entry["turn"]) != (lang, engine, turn) or entry["call"] != call_id:
+        return None
+    if prev_seq != seq or prev_samples > samples or time.time() - entry["at"] >= PREFETCH_TTL_S:
+        return None
+    return seq, prev_samples, samples
+
+
+def stale_turn(call_id: str, turn: int | None) -> bool:
+    """A turn (or its prefetch) older than one already answered in this call: never transcribed again."""
+    return turn is not None and turn <= _answered.get(call_id, -1)
+
+
+def answer_turn(call_id: str, turn: int | None) -> None:
+    """This turn is being answered: the same turn sent again is refused (`stale_turn`)."""
+    if turn is None:
+        return
+    _answered[call_id] = max(turn, _answered.get(call_id, -1))
+    _answered.move_to_end(call_id)
+    while len(_answered) > 2000:
+        _answered.popitem(last=False)
+
+
 def prefetch_heard(
     call_id: str,
     audio: bytes,
@@ -494,15 +531,33 @@ def prefetch_heard(
     engine: str,
     words: list[str] | None = None,
     isolation: Isolation | None = None,
+    turn: int | None = None,
 ) -> None:
     """
     Start transcribing a phrase the page offered at an early pause (`words`: names and terms to
     expect). What isolation would learn about the call is held (app/audio/callstate.py) and applied
     only when the turn uses this very prefetch.
+
+    One transcription per thing said: the same audio offered again starts nothing, and a longer
+    cut of the same streamed phrase in which the caller said nothing more reuses the last one's
+    words. A prefetch for a turn already answered is ignored.
     """
+    if stale_turn(call_id, turn):
+        return
+    key = _audio_key(audio, lang, engine, isolation)
+    prev = _heard.get(call_id)
+    if prev and prev["key"] == key and prev["turn"] == turn and time.time() - prev["at"] < PREFETCH_TTL_S:
+        return
+    same = _same_words(call_id, prev, lang, engine, isolation, turn)
     learned: list[callstate.Change] = []
 
     async def heard() -> Transcript:
+        if same is not None and prev is not None:
+            seq, since, until = same
+            if await live_isolation.spoke_after(call_id, seq, since, until) is False:
+                result = await prev["transcript"]
+                learned.extend(prev["learned"])
+                return result
         with callstate.held() as pending:
             prepared = await _for_stt(audio, isolation)
         learned.extend(pending)
@@ -511,10 +566,15 @@ def prefetch_heard(
     task = asyncio.get_running_loop().create_task(heard())
     task.add_done_callback(_quiet)
     _heard[call_id] = {
-        "key": _audio_key(audio, lang, engine, isolation),
+        "key": key,
+        "call": call_id,
         "at": time.time(),
         "transcript": task,
         "learned": learned,
+        "lang": lang,
+        "engine": engine,
+        "turn": turn,
+        "phrase": None if isolation is None else isolation.phrase,
     }
     if len(_heard) > 500:
         stale = time.time() - PREFETCH_TTL_S
@@ -529,14 +589,25 @@ async def heard_in(
     engine: str,
     words: list[str] | None = None,
     isolation: Isolation | None = None,
+    turn: int | None = None,
 ) -> Transcript:
-    """What the caller said: the prefetched transcript when it matches, else a fresh one."""
+    """
+    What the caller said: the prefetched transcript when it matches (the same audio, or with the
+    switch on the same phrase in which the caller said nothing after the prefetch), else a fresh one.
+    """
     entry = _heard.pop(call_id, None)
-    if (
-        entry
-        and entry["key"] == _audio_key(audio, lang, engine, isolation)
-        and time.time() - entry["at"] < PREFETCH_TTL_S
-    ):
+    usable = False
+    if entry and entry["turn"] == turn and time.time() - entry["at"] < PREFETCH_TTL_S:
+        if entry["key"] == _audio_key(audio, lang, engine, isolation):
+            usable = True
+        else:
+            same = _same_words(call_id, entry, lang, engine, isolation, turn)
+            if same is not None:
+                seq, since, until = same
+                usable = await live_isolation.spoke_after(call_id, seq, since, until) is False
+                if usable:
+                    log.info("[playground] phrase %s: prefetched words kept (nothing said after them)", seq)
+    if entry and usable:
         try:
             heard = await entry["transcript"]
         except Exception:  # noqa: BLE001 - transcribe again below

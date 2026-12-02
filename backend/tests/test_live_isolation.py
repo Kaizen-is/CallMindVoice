@@ -40,7 +40,7 @@ def _fresh(monkeypatch) -> Iterator[None]:  # noqa: ANN001
     live.reset()
     speaker.reset()
     acceptance.reset()
-    for state in (pv._busy, pv._heard):
+    for state in (pv._busy, pv._heard, pv._answered):
         state.clear()
     yield
     iso.reset()
@@ -167,14 +167,18 @@ def test_isolate_turn_uses_the_stream_else_the_upload(monkeypatch) -> None:  # n
 def test_listen_and_a_turn_that_names_the_phrase(api, sql, monkeypatch) -> None:  # noqa: ANN001, F811
     call_id = _open_call(api, _seed_agent(sql))
     x = person(3.0)
-    for at in range(0, len(x), PIECE):
+    for chunk, at in enumerate(range(0, len(x), PIECE)):
         pcm = (np.clip(x[at : at + PIECE], -1, 1) * 32767).astype("<i2").tobytes()
         res = api.post(
             "/playground/listen",
-            data={"callId": call_id, "seq": "0", "offset": str(at)},
+            data={"callId": call_id, "seq": "0", "offset": str(at), "turnId": "4", "chunk": str(chunk)},
             files={"audio": ("piece.pcm", pcm, "application/octet-stream")},
         )
-        assert res.status_code == 204, res.text
+        assert res.status_code == 200, res.text
+        # The answer names what it answers; without Silero here it says the page cannot rely on it.
+        got = res.json()
+        assert (got["callId"], got["turnId"], got["seq"], got["chunk"]) == (call_id, 4, 0, chunk)
+        assert got["startMs"] == round(at / 16) and got["status"] == "vad_unavailable"
     heard: list[float] = []
 
     async def transcribe(audio: bytes, **kw):  # noqa: ANN003
