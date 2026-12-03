@@ -23,6 +23,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
+from starlette.requests import HTTPConnection
 
 from app import db
 from app.config import get_settings
@@ -135,8 +136,8 @@ class Session:
     tenant: dict[str, Any]
 
 
-def current_session(request: Request) -> Session | None:
-    """The logged-in user and tenant for this request, or None. Never raises."""
+def current_session(request: HTTPConnection) -> Session | None:
+    """The logged-in user and tenant for this request (or WebSocket), or None. Never raises."""
     token = request.cookies.get(COOKIE)
     secret = session_secret()
     if not token or not secret:

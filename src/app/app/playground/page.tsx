@@ -28,6 +28,7 @@ export default async function PlaygroundPage() {
       agentVoices={data.agentVoices}
       agentEngines={data.agentEngines}
       speech={data.speech}
+      sts={data.sts}
       agents={data.agents}
       elevenVoices={data.elevenVoices}
       geminiVoices={data.geminiVoices}

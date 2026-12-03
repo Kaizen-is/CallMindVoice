@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse
 
 from app.auth import check_api_key
 from app.rag.pages import PageError, delete_pages, list_pages, set_groups, upsert_pages
+from app.rag.routing import warm_soon
 
 router = APIRouter(prefix="/knowledge")
 
@@ -53,6 +54,7 @@ async def put_pages(request: Request) -> JSONResponse:
         result = await upsert_pages(auth.tenant_id, pages)
     except PageError as err:
         return _invalid(str(err))
+    warm_soon(auth.tenant_id)  # the next question should not pay for reloading the changed knowledge base
     return JSONResponse(result.as_dict())
 
 
@@ -63,7 +65,9 @@ async def remove_pages(request: Request) -> JSONResponse:
     urls = body.get("urls") if body else None
     if not isinstance(urls, list) or not all(isinstance(u, str) for u in urls):
         return _invalid('Send {"urls": [ … ]}.')
-    return JSONResponse({"removed": delete_pages(auth.tenant_id, urls)})
+    removed = delete_pages(auth.tenant_id, urls)
+    warm_soon(auth.tenant_id)
+    return JSONResponse({"removed": removed})
 
 
 @router.get("/pages")
@@ -84,4 +88,5 @@ async def put_groups(request: Request) -> JSONResponse:
         count = set_groups(auth.tenant_id, groups)
     except PageError as err:
         return _invalid(str(err))
+    warm_soon(auth.tenant_id)
     return JSONResponse({"groups": count})

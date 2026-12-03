@@ -130,6 +130,7 @@ export function ConsoleShell({
       items: [
         { href: '/app/models/lab', labelKey: 'nav.devLab', icon: <IconZap size={17} /> },
         { href: '/app/models/voices', labelKey: 'nav.modelVoices', icon: <IconVolume size={17} /> },
+        { href: '/app/models/sts', labelKey: 'nav.modelSts', icon: <IconWave size={17} /> },
       ],
     },
     {

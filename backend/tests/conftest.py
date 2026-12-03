@@ -76,7 +76,7 @@ def sql(data_dir: Path):
 
 
 PROVIDER_ENV = (
-    "GEMINI_API_KEY", "GEMINI_MODEL", "GEMINI_STT_MODEL", "GEMINI_LIVE_URL",
+    "GEMINI_API_KEY", "GEMINI_MODEL", "GEMINI_STT_MODEL", "GEMINI_LIVE_URL", "STS_LIVE_URL",
     "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "OPENAI_API_KEY",
     "OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_TIMEOUT_MS", "OPENAI_EMBEDDING_MODEL", "OLLAMA_BASE_URL", "OLLAMA_MODEL",
     "OLLAMA_API_KEY", "OLLAMA_KEEP_ALIVE", "OLLAMA_TIMEOUT_MS", "LLM_PROVIDER", "LLM_FALLBACK_MODEL", "TTS_BASE_URL",
@@ -92,6 +92,7 @@ def _clean_providers(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """No provider is configured unless a test says so; module caches start empty."""
     for key in PROVIDER_ENV:
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("KNOWLEDGE_WARMUP", "0")  # no background loading against databases that come and go
     _reset_provider_state()
     yield
     _reset_provider_state()

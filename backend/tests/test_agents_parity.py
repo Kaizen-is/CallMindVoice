@@ -93,6 +93,7 @@ def _as_recorded(view: dict[str, Any]) -> dict[str, Any]:
     """A page's data without the fields added after the port (the Gemini voices and STT choice)."""
     _brb_stt_as_recorded(view)
     view.pop("geminiVoices", None)
+    view.pop("sts", None)  # the Playground's speech-to-speech choice (3 Dec 2026)
     if isinstance(view.get("speech"), dict):
         view["speech"].pop("gemini", None)  # the TTS page's Gemini readiness (Google's key)
         view["speech"].pop("isolation", None)  # the Playground's voice isolation switch (1 Dec 2026)

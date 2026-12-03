@@ -37,6 +37,8 @@ import {
   type TtsChoice,
 } from './model-picker';
 import { ScenarioCard } from './scenario-card';
+import { StsCall } from './sts-call';
+import type { StsInfo } from '@/lib/sts';
 import { Badge, Button, Card, EmptyState, PageHeader, Spinner } from '@/components/ui/primitives';
 import { Input, Select } from '@/components/ui/forms';
 import { useToast } from '@/components/ui/overlays';
@@ -132,6 +134,8 @@ function legacyVoice(): boolean {
 
 /** This browser's voice isolation switch (the Playground). */
 const ISOLATION_KEY = 'callmind.playground.isolation';
+/** Which way the Playground talks: STT · LLM · TTS, or one speech-to-speech model (STS). */
+const MODE_KEY = 'callmind.playground.mode';
 
 /** A voice-call endpoint (`/playground/call`, `/playground/turn`…), served by the Python backend. */
 function callApi(path: string): string {
@@ -172,6 +176,7 @@ export function Playground({
   agentEngines,
   agentVoices = {},
   speech,
+  sts,
 }: {
   agent: {
     id: string;
@@ -203,6 +208,8 @@ export function Playground({
     /** The voice isolation switch can be offered: the Nearfield model runs on the server. */
     isolation?: boolean;
   };
+  /** Speech to speech (gemini-4-live): one model in place of STT, LLM and TTS. */
+  sts?: StsInfo;
 }) {
   const router = useRouter();
   const toast = useToast();
@@ -228,6 +235,15 @@ export function Playground({
       return !on;
     });
   const isolating = isolationOn && speech.isolation === true;
+  // STT · LLM · TTS (the pipeline) or speech to speech: remembered in this browser.
+  const [mode, setModeState] = useState<'pipeline' | 'sts'>('pipeline');
+  useEffect(() => {
+    try {
+      if (localStorage.getItem(MODE_KEY) === 'sts' && sts) setModeState('sts');
+    } catch {
+      /* storage blocked: the pipeline */
+    }
+  }, [sts]);
   const sttOn = speech.stt[sttEngine];
   const ttsOn = speech.tts[ttsEngine];
   // Whose voices speak: our own TTS (Laylo, Isomiddin, clones), the chosen
@@ -1191,6 +1207,17 @@ export function Playground({
   }, [selectedAgentId]);
 
   // Switching who you talk to starts a fresh session with a clean transcript.
+  const setMode = (next: 'pipeline' | 'sts') => {
+    if (next === mode) return;
+    stopVoiceConversation();
+    setModeState(next);
+    try {
+      localStorage.setItem(MODE_KEY, next);
+    } catch {
+      /* this page only */
+    }
+  };
+
   const switchAgent = (agentId: string) => {
     if (agentId === selectedAgentId) return;
     stopVoiceConversation();
@@ -1262,6 +1289,7 @@ export function Playground({
         title={t('play.title')}
         subtitle={t('play.subtitle')}
         actions={
+          mode === 'sts' ? undefined : (
           <>
             <Button
               variant="secondary"
@@ -1283,6 +1311,7 @@ export function Playground({
               {t('play.newCall', 'New call')}
             </Button>
           </>
+          )
         }
       />
 
@@ -1300,6 +1329,33 @@ export function Playground({
             </option>
           ))}
         </Select>
+        {sts && (
+          <div className="inline-flex overflow-hidden rounded-full bg-surface-3 p-0.5" role="group" aria-label={t('sts.modeSwitch', 'How the agent talks')}>
+            {(
+              [
+                ['pipeline', t('sts.pipeline', 'STT · LLM · TTS'), t('sts.pipelineHint', 'Speech recognition, a language model and a voice, each chosen on its own')],
+                ['sts', t('sts.button', 'STS'), t('sts.buttonHint', 'Speech to speech: one model hears and answers (Gemini 4 Live)')],
+              ] as const
+            ).map(([id, label, hint]) => (
+              <button
+                key={id}
+                type="button"
+                title={hint}
+                aria-pressed={mode === id}
+                onClick={() => setMode(id)}
+                style={{ fontSize: 12, lineHeight: '18px' }}
+                className={cn(
+                  'rounded-full px-3 py-1 font-medium transition-colors',
+                  mode === id ? 'bg-brand text-white shadow-e1' : 'text-ink-2 hover:text-ink',
+                )}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
+        {mode === 'pipeline' && (
+        <>
         <span className="text-[12.5px] text-ink-3">{t('play.voiceLabel', 'Voice')}</span>
         <ModelMenu
           options={modelOptions(TTS_MODELS, speech.tts)}
@@ -1345,8 +1401,24 @@ export function Playground({
           )}
         </Select>
         )}
+        </>
+        )}
       </div>
 
+      {mode === 'sts' && sts ? (
+        <StsCall
+          key={selectedAgentId}
+          agentId={selectedAgentId}
+          agentName={agentName}
+          primaryLang={agent.primaryLang}
+          sts={sts}
+          isolationAvailable={speech.isolation === true}
+          isolationOn={isolationOn}
+          onToggleIsolation={toggleIsolation}
+          t={t}
+        />
+      ) : (
+      <>
       {/* A goal-led agent calls the tester: who to play and what it will ask (Python backend only). */}
       <ScenarioCard agentId={selectedAgentId} callId={callId} t={t} />
 
@@ -1807,6 +1879,8 @@ export function Playground({
           </Card>
         </div>
       </div>
+      </>
+      )}
     </div>
   );
 }

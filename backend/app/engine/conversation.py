@@ -104,6 +104,10 @@ def _to_citations(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+# The Playground's speech-to-speech calls (app/sts.py) cite the pages their searches found the same way.
+to_citations = _to_citations
+
+
 def _record_gap(tx, tenant_id: str, question: str, score: float) -> None:  # noqa: ANN001
     normalized = utf16_slice(js_trim(question), 0, 300)
     if utf16_len(normalized) < 6:

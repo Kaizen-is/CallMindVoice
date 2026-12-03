@@ -7,6 +7,7 @@ import { cn } from '@/lib/utils';
 import { Card, PageHeader, Spinner } from '@/components/ui/primitives';
 import { useToast } from '@/components/ui/overlays';
 import { IconPlay, IconStop } from '@/components/icons';
+import { GenderBadge, splitGender } from '@/components/ui/gender-badge';
 
 export interface GalleryVoice {
   id: string;
@@ -155,9 +156,16 @@ export function VoicesGallery({
                   <span className="truncate text-[14px] font-semibold text-ink">{v.name}</span>
                   <span className="shrink-0 text-[11px] text-ink-3">{model?.name}</span>
                 </div>
-                <div className="truncate text-[11.5px] text-ink-3">
-                  {ready ? v.note : t('lab.missing').replace('{setup}', model?.setup ?? '')}
-                </div>
+                {ready ? (
+                  <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
+                    {splitGender(v.note).gender && <GenderBadge gender={splitGender(v.note).gender!} t={t} />}
+                    <span className="truncate text-[11.5px] text-ink-3">{splitGender(v.note).rest}</span>
+                  </div>
+                ) : (
+                  <div className="truncate text-[11.5px] text-ink-3">
+                    {t('lab.missing').replace('{setup}', model?.setup ?? '')}
+                  </div>
+                )}
                 <p className="mt-2 text-[12.5px] leading-snug text-ink-2">“{sampleFor(v.id)}”</p>
               </div>
             </Card>

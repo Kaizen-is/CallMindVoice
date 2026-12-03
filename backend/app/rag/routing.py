@@ -23,6 +23,7 @@ froze every other request meanwhile.
 import asyncio
 import json
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -31,8 +32,9 @@ import numpy as np
 from sqlalchemy import Connection
 
 from app import db
+from app.env import env
 from app.rag.embed import LOCAL_DIM, LOCAL_ENGINE_ID, hosted_embed, hosted_engine_id, local_embed
-from app.rag.retrieve import Corpus, RetrievalResult, build_corpus, rank
+from app.rag.retrieve import Corpus, RetrievalResult, build_corpus, load_corpus, rank
 from app.rag.text import normalize, stem, tokenize
 
 log = logging.getLogger(__name__)
@@ -319,6 +321,55 @@ async def query_vector(query: str, gc: GroupedCorpus) -> tuple[np.ndarray | None
 def _load(tenant_id: str) -> GroupedCorpus:
     with db.connect() as conn:
         return load(conn, tenant_id)
+
+
+# ── warming ──────────────────────────────────────────────────────────
+
+
+def warm(tenant_id: str) -> None:
+    """
+    Load a tenant's knowledge base, and each group's search in each language, before the first question.
+    Otherwise the first search after a start or a page change pays it: ~0.9 s for the BRB library (595
+    pages, 3,812 chunks), 3.7 s seen while a call was streaming audio. Never raises.
+    """
+    try:
+        with db.connect() as conn:
+            if not has_grouped_knowledge(conn, tenant_id):
+                load_corpus(conn, tenant_id)
+                return
+            gc = load(conn, tenant_id)
+        langs = sorted({lang for lang in gc.langs.tolist() if lang})
+        for lang in [*langs, None]:
+            subset(gc, (), lang)
+            for group in sorted(set(gc.groups.tolist())):
+                subset(gc, (group,), lang)
+    except Exception as err:  # noqa: BLE001 - warming is only ever a head start
+        log.warning("knowledge warm-up for %s failed: %s", tenant_id, err)
+
+
+def warming_on() -> bool:
+    """KNOWLEDGE_WARMUP=0 turns it off (the tests do: their databases come and go)."""
+    return env("KNOWLEDGE_WARMUP", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def warm_soon(tenant_id: str) -> None:
+    """`warm` on a background thread: the caller does not wait."""
+    if warming_on():
+        threading.Thread(target=warm, args=(tenant_id,), name=f"warm-{tenant_id}", daemon=True).start()
+
+
+def warm_all() -> None:
+    """Every knowledge base on this server (at API start)."""
+    if not warming_on():
+        return
+    try:
+        with db.connect() as conn:
+            tenants = [r["tenant_id"] for r in db.fetch_all(conn, "SELECT DISTINCT tenant_id FROM chunks")]
+    except Exception as err:  # noqa: BLE001
+        log.warning("knowledge warm-up skipped: %s", err)
+        return
+    for tenant_id in tenants:
+        warm(tenant_id)
 
 
 def _route_and_rank(

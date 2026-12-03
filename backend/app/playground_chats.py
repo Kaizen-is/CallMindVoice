@@ -25,6 +25,7 @@ from app.speech.speko import ELEVEN_VOICES, GEMINI_VOICES
 from app.speech.speko_live import live_ready
 from app.speech.stt import stt_engines
 from app.speech.tts import tts_engines
+from app.sts import playground_sts
 from app.voices import list_custom_voices
 
 _CITATION_KEYS = ("documentTitle", "heading", "snippet", "score")
@@ -204,6 +205,8 @@ def playground_page(session: Session) -> dict[str, Any]:
             # The page's voice isolation switch: shown when the Nearfield model can run here.
             "isolation": nearfield_ready(),
         },
+        # Speech to speech (app/sts.py): gemini-4-live in place of STT, LLM and TTS.
+        "sts": playground_sts(),
         "agents": agents,
         "elevenVoices": [{"id": v["id"], "name": v["name"]} for v in ELEVEN_VOICES],
         "geminiVoices": [{"id": v["id"], "name": v["name"]} for v in GEMINI_VOICES],
