@@ -13,18 +13,33 @@ Creates (or updates — safe to run again):
   • with --new-key, an API key (read, write) for the scraper; printed once.
 
 Needs migration 0002 (`alembic upgrade head`).
+
+At start (`startup_router`, mounted from app/main.py), BRB_TESTER_EMAIL and BRB_TESTER_PASSWORD in .env set up
+the same login without the script (`ensure_tester_login`): what is missing is created (the company, the login, the
+two agents) and the password follows .env. Unlike the script it never rewrites agents that exist (Agent studio
+edits stay) and never touches other companies' copies.
 """
 
 import argparse
+import asyncio
 import json
+import logging
 import secrets
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import APIRouter, FastAPI
 
 from app import db
-from app.auth import api_key_hash, hash_password
+from app.auth import api_key_hash, hash_password, verify_password
 from app.engine.conversation import DEFAULT_ESCALATION, DEFAULT_HOURS
+from app.env import env
 from app.ids import new_id, now_iso
+from app.jscompat import js_trim
 from app.rag.pages import table_ready
+
+log = logging.getLogger("callmind.brb")
 
 TENANT_ID = "ten_brb_website"
 INFO_AGENT_ID = "agt_brb_info"
@@ -256,6 +271,94 @@ def ensure(email: str, password: str | None, new_key: bool) -> dict[str, str]:
             )
             out["api_key"] = raw
     return out
+
+
+def _create_tenant(tx, stamp: str) -> None:  # noqa: ANN001
+    """The company, as `ensure` creates it, marked as the shared library the other companies' copies read."""
+    db.execute(
+        tx,
+        """INSERT INTO tenants (id, name, slug, industry, country, timezone, plan, locale, status, onboarded,
+             settings_json, created_at, updated_at)
+           VALUES (:id, 'BRB — website agents', 'brb-website', 'finance', 'UZ', 'Asia/Tashkent', 'pro',
+             'uz', 'active', 1, :settings, :now, :now)""",
+        id=TENANT_ID,
+        settings=json.dumps({"sharedLibrary": True}),
+        now=stamp,
+    )
+
+
+def ensure_tester_login(email: str, password: str) -> dict[str, str]:
+    """
+    The BRB tester login as .env names it (BRB_TESTER_EMAIL, BRB_TESTER_PASSWORD): creates what is missing — the
+    company, the login, the two agents — and keeps the password as .env says. Agents that exist are left as they
+    are, and nothing outside this company is touched. The address is stored in lower case: sign-in looks it up so.
+    """
+    email = js_trim(email).lower()
+    stamp = now_iso()
+    out: dict[str, str] = {}
+    with db.transaction() as tx:
+        if db.fetch_one(tx, "SELECT id FROM tenants WHERE id = :id", id=TENANT_ID):
+            out["tenant"] = "exists"
+        else:
+            _create_tenant(tx, stamp)
+            out["tenant"] = "created"
+
+        user = db.fetch_one(
+            tx, "SELECT id, tenant_id, password_hash FROM users WHERE lower(email) = lower(:e)", e=email
+        )
+        if user and user["tenant_id"] != TENANT_ID:
+            out["login"] = f"skipped: {email} belongs to another company"
+            return out
+        if not user:
+            db.execute(
+                tx,
+                """INSERT INTO users (id, tenant_id, email, name, password_hash, role, locale, status, created_at,
+                     updated_at)
+                   VALUES (:id, :t, :e, 'BRB tester', :h, 'owner', 'uz', 'active', :now, :now)""",
+                id=new_id("usr"),
+                t=TENANT_ID,
+                e=email,
+                h=hash_password(password),
+                now=stamp,
+            )
+            out["login"] = f"created {email}"
+        elif not verify_password(password, user["password_hash"] or ""):
+            db.execute(tx, "UPDATE users SET password_hash = :h, status = 'active', updated_at = :now WHERE id = :id",
+                       h=hash_password(password), now=stamp, id=user["id"])  # fmt: skip
+            out["login"] = f"password set from .env for {email}"
+        else:
+            out["login"] = f"exists {email}"
+
+        made = []
+        for template, agent_id in zip(DEFAULT_AGENTS, (INFO_AGENT_ID, CALL_AGENT_ID), strict=True):
+            if not db.fetch_one(tx, "SELECT id FROM agents WHERE id = :id", id=agent_id):
+                upsert_agent(tx, TENANT_ID, agent_id, template, "live", "", stamp)
+                made.append(agent_id)
+        out["agents"] = f"created {', '.join(made)}" if made else "exist (left as they are)"
+    return out
+
+
+def tester_from_env() -> dict[str, str] | None:
+    """The login from .env, when both BRB_TESTER_EMAIL and BRB_TESTER_PASSWORD are set (else nothing)."""
+    email, password = js_trim(env("BRB_TESTER_EMAIL")), env("BRB_TESTER_PASSWORD")
+    if not email or not password:
+        return None
+    return ensure_tester_login(email, password)
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    try:
+        done = await asyncio.to_thread(tester_from_env)
+        if done:
+            log.warning("[brb] tester login from .env: %s", "; ".join(f"{k} {v}" for k, v in done.items()))
+    except Exception as err:  # noqa: BLE001 - a missing login must not stop the API
+        log.warning("[brb] tester login from .env not set up: %s", err)
+    yield
+
+
+# Mounted in app/main.py after the schema's (the tables must exist first). Tests start apps without it.
+startup_router = APIRouter(lifespan=_lifespan)
 
 
 # The agents every company gets (app/default_agents.py); this company holds the originals.

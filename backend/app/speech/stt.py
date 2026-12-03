@@ -8,7 +8,8 @@ Uzbek-primary agent and the better transcript wins — the caller waits for the
 slower one, never both. Without Whisper, Gemini covers the non-Uzbek side and
 stands in when Kotib is down. By name: GAPI (`gapi`), Zipformer in-process
 (`local`), gemini-3.5 from Google, never Speko (`gemini`), ElevenLabs Scribe via Speko
-(`scribe`), BRB Whisper through the BRB speech proxy (`brb`).
+(`scribe`), BRB Whisper through the BRB speech proxy (`brb`), tinyasr in the app (`tinyasr`;
+`tinyasr_live` gives one finished utterance the same full pass).
 """
 
 import asyncio
@@ -22,7 +23,7 @@ from app import http
 from app.env import env
 from app.jscompat import JS_B, js_trim, utf16_len
 from app.llm.gemini import gemini_transcribe, has_gemini
-from app.speech import zipformer
+from app.speech import tinyasr, zipformer
 from app.speech.brb import STT_MODEL as BRB_STT_MODEL
 from app.speech.brb import brb_configured, brb_transcribe
 from app.speech.denoise import denoise
@@ -53,7 +54,18 @@ log = logging.getLogger("callmind.stt")
 
 Transcript = dict  # {text, engine, language}
 
-STT_ENGINES = ("auto", "gapi", "local", "gemini", "gemini_live", "scribe", "scribe_live", "brb")
+STT_ENGINES = (
+    "auto",
+    "gapi",
+    "local",
+    "gemini",
+    "gemini_live",
+    "scribe",
+    "scribe_live",
+    "brb",
+    "tinyasr",
+    "tinyasr_live",
+)
 
 
 class SttError(Exception):
@@ -84,6 +96,8 @@ def stt_engines() -> dict[str, bool]:
         "scribe": speko_configured(),
         "scribe_live": speko_configured(),
         "brb": brb_configured(),
+        "tinyasr": tinyasr.tinyasr_available(),
+        "tinyasr_live": tinyasr.tinyasr_available(),
     }
 
 
@@ -104,6 +118,8 @@ def stt_engine_ids() -> dict[str, bool]:
         "scribe": speko_configured(),
         "scribe_live": speko_configured(),
         "brb": brb_configured(),
+        "tinyasr": tinyasr.tinyasr_available(),
+        "tinyasr_live": tinyasr.tinyasr_available(),
     }
 
 
@@ -134,6 +150,8 @@ async def transcribe_one(engine: str, audio: bytes, language: str | None = None)
         return await _speko_scribe(audio, language, live=True)
     if engine == "brb":
         return await _brb_whisper(audio, language)
+    if engine in ("tinyasr", "tinyasr_live"):
+        return await _tinyasr(audio, engine)
     heard = await _gemini(audio, language or "uz")
     if heard is None:
         raise SttError("gemini_failed")
@@ -221,6 +239,19 @@ async def _local_zipformer(audio: bytes) -> Transcript:
         return {"text": uzbek_numbers_to_digits(text), "engine": "local", "language": "uz"} if text else _empty()
 
     return await _logged("local", "uzbek-zipformer", audio, work)
+
+
+async def _tinyasr(audio: bytes, engine: str = "tinyasr") -> Transcript:
+    """tinyasr in the app (app/speech/tinyasr.py): one full pass over the finished phrase, greedy."""
+
+    async def work() -> Transcript:
+        try:
+            text = await tinyasr.transcribe_wav(audio)
+        except Exception as err:
+            raise SttError(f"tinyasr: {err or 'failed'}") from err
+        return {"text": text, "engine": engine, "language": "uz"} if text and not _is_hallucination(text) else _empty()
+
+    return await _logged("tinyasr", tinyasr.MODEL, audio, work)
 
 
 async def _speko_gemini(audio: bytes, language: str | None = None, live: bool = False) -> Transcript:
@@ -454,6 +485,10 @@ async def transcribe(
             return await _speko_scribe(await denoise(audio) if clean else audio, language, live=True)
         if engine == "brb":
             return await _brb_whisper(await denoise(audio) if clean else audio, language)
+        if engine in ("tinyasr", "tinyasr_live"):
+            # No noise cleaner: tinyasr was measured on the audio as it came (and isolated); cleaned audio
+            # hurt STT in published tests (Krisp, AssemblyAI).
+            return await _tinyasr(audio, engine)
         return await _gapi_one(audio, language, clean, vocabulary)
 
     has_kotib = bool(env("STT_TRANSCRIBE_URL"))

@@ -37,10 +37,18 @@ from tests.conftest import _reset_provider_state
 
 GOLDEN = json.loads((Path(__file__).parent / "fixtures" / "golden_agents.json").read_text(encoding="utf-8"))
 
-# Engines added after the port (Gemini STT/TTS through Speko, 18 Nov 2026). The TypeScript these
-# fixtures were recorded from did not have them, so the replay runs with the engine list as it was
-# then; everything else must still match exactly. Their own tests: test_speko_gemini.py.
-NEW_SINCE_PORT = {"speko_live", "scribe_live", "gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"}
+# Engines added after the port (Gemini STT/TTS through Speko, 18 Nov 2026; tinyasr in the app, 2 Dec 2026).
+# The TypeScript these fixtures were recorded from did not have them, so the replay runs with the engine
+# list as it was then; everything else must still match exactly. Their own tests: test_speko_gemini.py,
+# test_tinyasr.py.
+NEW_SINCE_PORT = {
+    "speko_live",
+    "scribe_live",
+    "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
+    "tinyasr",
+    "tinyasr_live",
+}
 
 
 @pytest.fixture(autouse=True)
@@ -92,6 +100,8 @@ def _as_recorded(view: dict[str, Any]) -> dict[str, Any]:
     if isinstance(stt, dict):
         stt.pop("gemini_live", None)
         stt.pop("scribe_live", None)
+        stt.pop("tinyasr", None)  # tinyasr in the app (2 Dec 2026)
+        stt.pop("tinyasr_live", None)
         # The live-words address now also serves the streaming cloud models (not only Zipformer).
         if not stt.get("local"):
             view["speech"]["streamUrl"] = None

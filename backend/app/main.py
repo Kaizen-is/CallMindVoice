@@ -12,10 +12,11 @@ import pkgutil
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from app import benchmark, routers, schema
+from app import benchmark, brb_setup, routers, schema
 from app.auth import ApiKeyError
 from app.config import get_settings
 from app.routers import live, playground, speech, system, telephony
+from app.speech import tinyasr
 
 # Mounted first, in this order; every other module in app/routers with a `router` is mounted after them
 # (alphabetically), so a new area only needs its own file.
@@ -56,6 +57,10 @@ def create_app() -> FastAPI:
 
 app = create_app()
 # At start, in this order: the database schema (app/schema.py: a fresh install gets its tables, a database
-# that missed a migration gets it), then the deploy benchmark, once per site build, in the background.
+# that missed a migration gets it), the BRB tester login from .env (BRB_TESTER_EMAIL / BRB_TESTER_PASSWORD, when
+# set), then the deploy benchmark, once per site build, in the background, then tinyasr's workers warmed in the
+# background (when its files are here).
 app.include_router(schema.startup_router)
+app.include_router(brb_setup.startup_router)
 app.include_router(benchmark.startup_router)
+app.include_router(tinyasr.startup_router)

@@ -10,6 +10,8 @@ every answer to the browser is the whole utterance heard so far.
   gemini_live   gemini-3.5-transcribe-live, straight from Google (gemini_live.py): word by word.
                 Never through Speko: when Google refuses, the live words fail.
   scribe_live   scribe_v3_live (ElevenLabs): word by word while they speak
+  tinyasr_live  tinyasr in the app (tinyasr.py): word by word, and finish() answers with the full pass of the
+                phrase (started at a 0.4 s pause), so the turn gets the more accurate text
 
 Speko bills the audio streamed, so a socket closes after IDLE_CLOSE_S without audio.
 """
@@ -31,6 +33,7 @@ from app.jscompat import js_trim
 from app.speech.gemini_live import GeminiLiveError, GeminiLiveStream
 from app.speech.gemini_speech import gemini_speech_configured
 from app.speech.speko import speko_configured
+from app.speech.tinyasr import TinyasrLive, tinyasr_available
 from app.speech.uz_script import uz_display
 from app.usage_log import UsageEntry, record_usage
 
@@ -47,14 +50,19 @@ RESET_DROP_S = 1.5  # after a reset, transcripts of the audio before it are drop
 IDLE_CLOSE_S = 60.0
 
 
+LIVE_ENGINES = (*LIVE_ROUTES, "tinyasr_live")
+
+
 def live_engine(name: object) -> bool:
-    return isinstance(name, str) and name in LIVE_ROUTES
+    return isinstance(name, str) and name in LIVE_ENGINES
 
 
 def live_ready(engine: str) -> bool:
     """Whether this server can stream `engine`: Gemini from Google (GEMINI_API_KEY), Scribe from Speko."""
     if engine == "gemini_live":
         return gemini_speech_configured()
+    if engine == "tinyasr_live":
+        return tinyasr_available()
     return speko_configured()
 
 
@@ -319,7 +327,7 @@ class GoogleLive:
 
 # ── the open streams, one per (user, browser session, engine) ───────
 
-_streams: dict[tuple[str, str, str], "SpekoLiveStream | GoogleLive"] = {}
+_streams: dict[tuple[str, str, str], "SpekoLiveStream | GoogleLive | TinyasrLive"] = {}
 _lock = asyncio.Lock()
 
 
@@ -333,7 +341,7 @@ async def _close_idle() -> None:
 
 async def stream_for(
     owner: str, sid: str, engine: str, tenant_id: str | None, language: str = "uz"
-) -> "SpekoLiveStream | GoogleLive":
+) -> "SpekoLiveStream | GoogleLive | TinyasrLive":
     if not live_ready(engine):
         raise LiveSttError("live_stt_not_configured")
     async with _lock:
@@ -341,11 +349,12 @@ async def stream_for(
         key = (owner, sid, engine)
         stream = _streams.get(key)
         if stream is None:
-            stream = (
-                GoogleLive(language, tenant_id)
-                if engine == "gemini_live"
-                else SpekoLiveStream(engine, language, tenant_id)
-            )
+            if engine == "gemini_live":
+                stream = GoogleLive(language, tenant_id)
+            elif engine == "tinyasr_live":
+                stream = TinyasrLive(language)
+            else:
+                stream = SpekoLiveStream(engine, language, tenant_id)
             _streams[key] = stream
         return stream
 

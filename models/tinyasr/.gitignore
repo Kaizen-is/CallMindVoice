@@ -1,0 +1,4 @@
+# The tinyasr files are GPL-3.0-or-later (see LICENSE and README.md): kept out of git until someone decides.
+*
+!.gitignore
+!README.md

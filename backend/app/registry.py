@@ -85,6 +85,22 @@ ENGINES: tuple[EngineInfo, ...] = (
     EngineInfo(
         "stt", "brb", "BRB Whisper", "BRB (own model)", "server", False, ("uz", "ru", "en"), None, "BRB_SPEECH_LOGIN"
     ),
+    # tinyasr in the app (app/speech/tinyasr.py, models/tinyasr, GPL-3.0): one full pass per phrase; the live
+    # variant shows words while the caller speaks and still gives the turn the full pass.
+    EngineInfo(
+        "stt", "tinyasr", "tinyasr", "Open model (kotib.ai, Zipformer2)", "app", False, ("uz",), 0, "models/tinyasr"
+    ),
+    EngineInfo(
+        "stt",
+        "tinyasr_live",
+        "tinyasr live",
+        "Open model (kotib.ai, Zipformer2)",
+        "app",
+        True,
+        ("uz",),
+        0,
+        "models/tinyasr",
+    ),
     # text to speech
     EngineInfo("tts", "default", "Own TTS", "CallMind", "server", True, ("uz",), None, "TTS_BASE_URL"),
     # Our own model behind the BRB speech proxy (VPN): no per-minute price, but a request limit.

@@ -44,6 +44,7 @@ async def speech_live(request: Request, session: LoggedIn) -> JSONResponse:
       op      feed | finish | reset | close
       audio   the PCM piece (feed, optionally finish)
       engine  local (Zipformer, in the app; the default) | gemini_live (Google) | scribe_live (Speko)
+              | tinyasr_live (in the app; finish answers with the phrase's full pass)
     """
     try:
         form = await request.form()
@@ -87,8 +88,8 @@ async def speech_live(request: Request, session: LoggedIn) -> JSONResponse:
 
 
 async def _speko_live(form, session: Session, engine: str) -> JSONResponse:  # noqa: ANN001
-    """The same operations, answered by a streaming cloud model (app/speech/speko_live.py): Gemini from
-    Google (never Speko), Scribe through Speko."""
+    """The same operations, answered by a streaming model (app/speech/speko_live.py): Gemini from
+    Google (never Speko), Scribe through Speko, tinyasr in the app."""
     if not speko_live.live_ready(engine):
         return _error("engine_not_available", 503)
     sid = form.get("sid")

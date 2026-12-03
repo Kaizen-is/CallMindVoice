@@ -31,8 +31,8 @@ _CITATION_KEYS = ("documentTitle", "heading", "snippet", "score")
 
 
 def live_any() -> bool:
-    """Whether any streaming cloud model can give live words here."""
-    return live_ready("gemini_live") or live_ready("scribe_live")
+    """Whether any streaming model (cloud, or tinyasr in the app) can give live words here."""
+    return live_ready("gemini_live") or live_ready("scribe_live") or live_ready("tinyasr_live")
 
 
 def _citation(c: dict[str, Any]) -> dict[str, Any]:

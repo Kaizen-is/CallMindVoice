@@ -9,13 +9,28 @@
 import { useEffect, useState } from 'react';
 import type { ModelOption } from '@/components/ui/model-menu';
 
-export type SttChoice = 'auto' | 'gapi' | 'local' | 'gemini' | 'gemini_live' | 'scribe' | 'scribe_live' | 'brb';
+export type SttChoice =
+  | 'auto'
+  | 'gapi'
+  | 'local'
+  | 'gemini'
+  | 'gemini_live'
+  | 'scribe'
+  | 'scribe_live'
+  | 'brb'
+  | 'tinyasr'
+  | 'tinyasr_live';
 
 /** Engines that stream: the caller's words appear while they speak (/api/speech/live). */
-export const LIVE_STT: ReadonlySet<string> = new Set(['local', 'gemini_live', 'scribe_live']);
+export const LIVE_STT: ReadonlySet<string> = new Set(['local', 'gemini_live', 'scribe_live', 'tinyasr_live']);
 
-/** How long to wait for a streaming model's last words once the phrase ends (normally 0.1–0.4 s). */
+/**
+ * How long to wait for a streaming model's last words once the phrase ends (normally 0.1–0.4 s). tinyasr live
+ * answers with the phrase's full pass (started at the pause, usually done already); the long wait only keeps a
+ * long phrase from falling back to the live draft.
+ */
 export function liveFinishMs(engine: string): number {
+  if (engine === 'tinyasr_live') return 3000;
   return engine === 'gemini_live' || engine === 'scribe_live' ? 1200 : 900;
 }
 
@@ -31,6 +46,10 @@ export type TtsChoice =
 export const GEMINI_TTS: ReadonlySet<string> = new Set(['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']);
 
 export const STT_MODELS: Array<{ id: SttChoice; name: string; detail: string; setup: string }> = [
+  // First, so they are the starting pick where the files are installed (models/tinyasr): measured 2 Dec 2026 on 65
+  // real phrases, 9.5% of words wrong against 23.6% for the Gemini path, in 0.6 s instead of 3.2 s per phrase.
+  { id: 'tinyasr_live', name: 'tinyasr live', detail: 'in-app · words while speaking, full pass for the reply', setup: 'models/tinyasr' },
+  { id: 'tinyasr', name: 'tinyasr', detail: 'in-app · one full pass per phrase', setup: 'models/tinyasr' },
   { id: 'auto', name: 'Own STT', detail: 'CallMind', setup: 'STT_TRANSCRIBE_URL' },
   { id: 'gapi', name: 'GAPI', detail: 'gapi.uz', setup: 'GAPIAPI' },
   { id: 'local', name: 'Zipformer', detail: 'in-app · live', setup: 'models/uzbek-zipformer' },
@@ -84,6 +103,8 @@ const STT_REGISTRY_IDS: Record<SttChoice, string[]> = {
   scribe: ['scribe'],
   scribe_live: ['scribe_live'],
   brb: ['brb'],
+  tinyasr: ['tinyasr'],
+  tinyasr_live: ['tinyasr_live'],
 };
 
 /** Which STT choices this server can run, from a list of registry engines with `ready`. */
